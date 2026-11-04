@@ -96,7 +96,7 @@ export type SearchType = 'song' | 'playlist' | 'album'
 /** 听歌模式频道 */
 export interface Station {
   id: string
-  kind: 'toplist' | 'category' | 'local'
+  kind: 'toplist' | 'playlist' | 'category' | 'local'
   name: string
   desc?: string
   icon?: string

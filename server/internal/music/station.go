@@ -10,11 +10,11 @@ import (
 	"github.com/guohuiyuan/music-lib/model"
 )
 
-// Station 听歌模式里的一个频道：来源可以是汽水的榜单 / 推荐歌单（toplist），或歌单分类（category）。
+// Station 听歌模式里的一个频道：来源可以是汽水的榜单 / 推荐歌单（toplist）、歌单（playlist），或歌单分类（category）。
 // kind 为 local 的频道（如"熟悉模式"）由前端用本地的喜欢和历史生成。
 type Station struct {
 	ID    string `json:"id"`
-	Kind  string `json:"kind"` // toplist | category | local
+	Kind  string `json:"kind"` // toplist | playlist | category | local
 	Name  string `json:"name"`
 	Desc  string `json:"desc,omitempty"`
 	Icon  string `json:"icon,omitempty"`
@@ -40,6 +40,7 @@ var commonStations = []Station{
 
 // 探索更多新模式：按曲风 / 场景分类
 var moreStations = []Station{
+	{ID: "7200303561195061287", Kind: "playlist", Name: "抖音热歌", Desc: "短视频刷屏的热门歌曲"},
 	{ID: "14", Kind: "category", Name: "流行", Desc: "当下最火的流行金曲"},
 	{ID: "20", Kind: "category", Name: "国风", Desc: "大气旋律，惊艳世界"},
 	{ID: "8", Kind: "category", Name: "华语", Desc: "耳熟能详的华语好歌"},
@@ -54,7 +55,7 @@ var moreStations = []Station{
 
 const stationsDiskFile = "stations.json"
 
-// Stations 返回听歌模式的频道列表；"更多"频道的封面取该分类第一个歌单的封面。
+// Stations 返回听歌模式的频道列表；"更多"频道的封面取该分类第一个歌单或歌单第一首歌的封面。
 // 结果同时保存到磁盘，程序重启后无需再等待上游即可显示。
 func (s *Service) Stations() (*Stations, error) {
 	return cached(s.cache, "stations", 6*time.Hour, func() (*Stations, error) {
@@ -91,7 +92,11 @@ func (s *Service) fetchStations() (*Stations, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if pls, err := s.CategoryPlaylists(FeedSource, st.ID, 1); err == nil && len(pls) > 0 {
+			if st.Kind == "playlist" {
+				if songs, err := s.Detail("playlist", FeedSource, st.ID); err == nil && len(songs) > 0 {
+					st.Cover = songs[0].Cover
+				}
+			} else if pls, err := s.CategoryPlaylists(FeedSource, st.ID, 1); err == nil && len(pls) > 0 {
 				st.Cover = pls[0].Cover
 			}
 		}()
@@ -178,8 +183,8 @@ func (s *Service) WarmStations() {
 func (s *Service) fetchStationSongs(kind, id string) ([]model.Song, error) {
 	var songs []model.Song
 	switch kind {
-	case "toplist":
-		list, err := s.Detail("toplist", FeedSource, id)
+	case "toplist", "playlist":
+		list, err := s.Detail(kind, FeedSource, id)
 		if err != nil {
 			return nil, err
 		}
