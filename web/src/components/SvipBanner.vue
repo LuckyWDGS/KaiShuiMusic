@@ -1,14 +1,14 @@
 <script setup lang="ts">
-// SVIP 横幅（仿汽水音乐样式，纯装饰）：开水音乐不需要账号，所有歌曲免费听，点击只给出提示
+// 多音源状态横幅；可播范围由各平台实际返回的音源决定。
 import { toast } from '@/stores/toast'
 
-const tip = () => toast('开水音乐全部歌曲免费畅听，无需开通会员')
+const tip = () => toast('仅播放完整音源，暂时不可用时跳过或提示重试')
 </script>
 
 <template>
   <div class="svip" @click="tip">
-    <span class="text">尊享 SVIP 专属音质 · 开水音乐免费畅听</span>
-    <span class="badge">已开通 <b>SVIP</b></span>
+    <span class="text">多平台音源 · 自动匹配完整歌曲</span>
+    <span class="badge">自动<b>换源</b></span>
   </div>
 </template>
 

@@ -6,11 +6,15 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
+	"net/http"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/api"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/app"
 	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
@@ -30,6 +34,17 @@ func main() {
 	if !acquireSingleInstance() {
 		if h := findWindow2("webview", "开水音乐"); h != 0 {
 			showMain(h)
+		}
+		client := &http.Client{Timeout: time.Second}
+		if response, err := client.Get("http://" + desktopAddr + "/api/ping"); err == nil {
+			var running struct {
+				Version string `json:"version"`
+			}
+			_ = json.NewDecoder(response.Body).Decode(&running)
+			_ = response.Body.Close()
+			if running.Version != "" && running.Version != api.Version {
+				messageBox("开水音乐", "当前托盘中仍在运行 v"+running.Version+"。\n请在托盘图标右键选择退出，再打开 v"+api.Version+"，播放修复才会生效。", 0)
+			}
 		}
 		return
 	}
@@ -64,6 +79,7 @@ func main() {
 	tray = newTrayIcon(w, hwnd)
 	defer tray.Remove()
 	mini := newMiniPlayer(w, hwnd, url)
+	defer mini.Destroy()
 	bindWindowControls(w, hwnd, mini)
 	w.Navigate(url + "/?platform=pc")
 	w.Run()

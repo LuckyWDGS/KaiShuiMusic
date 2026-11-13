@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/library"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/music"
@@ -28,22 +29,24 @@ import (
 var Version = "dev"
 
 type Server struct {
-	music   *music.Service
-	lib     *library.Store
-	static  fs.FS
-	dataDir string
-	audio   *audioCache
+	music     *music.Service
+	lib       *library.Store
+	static    fs.FS
+	dataDir   string
+	audio     *audioCache
+	diskAudio *audioFileCache
 }
 
 func New(svc *music.Service, lib *library.Store, static fs.FS, dataDir string) *Server {
-	return &Server{music: svc, lib: lib, static: static, dataDir: dataDir, audio: newAudioCache(6)}
+	return &Server{music: svc, lib: lib, static: static, dataDir: dataDir, audio: newAudioCache(6),
+		diskAudio: newAudioFileCache(filepath.Join(dataDir, "data", "cache", "audio-v2"))}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "version": Version})
+		writeJSON(w, map[string]any{"ok": true, "version": Version, "playback": "verified-stream-v2"})
 	})
 	mux.HandleFunc("GET /api/sources", s.handleSources)
 
@@ -118,6 +121,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	songs, err := s.music.Feed(page)
+	if err == nil && page <= 1 {
+		s.prioritizeCachedAudio(songs)
+	}
 	respond(w, songs, err)
 }
 
@@ -129,6 +135,9 @@ func (s *Server) handleStations(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStation(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	songs, err := s.music.StationSongs(q.Get("kind"), q.Get("id"))
+	if err == nil {
+		s.prioritizeCachedAudio(songs)
+	}
 	respond(w, songs, err)
 }
 
@@ -191,12 +200,67 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 // ---------- 播放 ----------
 
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
-	var song model.Song
-	if !readJSON(w, r, &song) {
+	var request struct {
+		model.Song
+		Failed *model.Song `json:"failed,omitempty"`
+	}
+	if !readJSON(w, r, &request) {
 		return
 	}
-	res, err := s.music.Resolve(song)
-	respond(w, res, err)
+	if request.Failed == nil {
+		if candidate, ok := s.cachedPlayback(request.Song); ok {
+			w.Header().Set("X-Audio-Cache", "HIT")
+			writeJSON(w, music.Resolved{Song: candidate, Switched: candidate.Source != request.Source || candidate.ID != request.ID,
+				ExpiresAt: time.Now().Add(3 * time.Minute).UnixMilli()})
+			return
+		}
+	} else {
+		// 解码失败时同时忘记本地音频，刷新后不能再次读到同一份坏文件。
+		s.music.RevokePlaybackProof(*request.Failed)
+		s.diskAudio.invalidate(streamCacheKey(*request.Failed))
+		s.audio.invalidate(streamCacheKey(*request.Failed))
+	}
+	res, err := s.music.ResolveContext(r.Context(), request.Song, request.Failed)
+	respondPlayback(w, res, err)
+}
+
+// A busy/timed-out provider does not prove that a track has no full source.
+// Let clients retry it without retaining an "unavailable song" entry.
+func respondPlayback(w http.ResponseWriter, v any, err error) {
+	if err != nil && music.IsPlaybackTransient(err) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "音源暂时不可用，请稍后重试", "retryable": true})
+		return
+	}
+	respond(w, v, err)
+}
+
+// 磁盘只接收已确认完整的音频。命中后无需重新联网检查已过期的播放 URL。
+func (s *Server) cachedPlayback(original model.Song) (model.Song, bool) {
+	if original.Source == "" || original.ID == "" {
+		return model.Song{}, false
+	}
+	if s.diskAudio.has(streamCacheKey(original)) {
+		original.URL = ""
+		return original, true
+	}
+	if s.music != nil {
+		if candidate, ok := s.music.CachedCandidate(original); ok && s.diskAudio.has(streamCacheKey(candidate)) {
+			candidate.URL = ""
+			return candidate, true
+		}
+	}
+	return model.Song{}, false
+}
+
+func (s *Server) prioritizeCachedAudio(songs []model.Song) {
+	for i, song := range songs {
+		if _, ok := s.cachedPlayback(song); ok {
+			songs[0], songs[i] = songs[i], songs[0]
+			return
+		}
+	}
 }
 
 func (s *Server) handleLyric(w http.ResponseWriter, r *http.Request) {

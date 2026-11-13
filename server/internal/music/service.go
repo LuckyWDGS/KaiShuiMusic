@@ -33,22 +33,22 @@ var (
 )
 
 type Service struct {
-	cache     *ttlCache
-	cacheDir  string   // 磁盘缓存目录（频道列表等），为空则不落盘
-	sodaInfos sync.Map // song id -> sodaInfoEntry
-	fastStart sync.Map // 推荐流 / 频道 -> 预热时确认可直接播放的歌曲 id（放在第一首）
+	cache      *ttlCache
+	cacheDir   string // 磁盘缓存目录（频道列表等），为空则不落盘
+	playback   *playbackResolver
+	refreshing sync.Map // 只刷新已打开的歌曲列表，不批量解析所有频道
 }
 
 func NewService(cacheDir string) *Service {
-	return &Service{cache: newTTLCache(512), cacheDir: cacheDir}
+	p := newPlaybackResolver()
+	p.loadHints(cacheDir)
+	return &Service{cache: newTTLCache(512), cacheDir: cacheDir, playback: p}
 }
 
-// Warmup 后台预热常用数据：推荐流、听歌模式频道及其歌曲，让首次打开各页面不用等待上游
+// Warmup 仅加载推荐目录。播放预热由可见页面或恢复队列指定曲目；启动时
+// 猜测一首随机推荐歌会与用户真正点击的歌曲争抢补充接口的两个连接。
 func (s *Service) Warmup() {
-	if songs, err := s.Feed(1); err == nil {
-		s.findFastStart(songs, "feed")
-	}
-	s.WarmStations()
+	_, _ = s.Feed(1)
 }
 
 // ---------- 首页 ----------
@@ -123,7 +123,7 @@ func (s *Service) recommendPlaylists() []model.Playlist {
 
 // Feed 返回"为你推荐"的歌曲流：合并汽水官方榜单歌曲，去重后随机打散，按页返回。
 func (s *Service) Feed(page int) ([]model.Song, error) {
-	pool, err := cached(s.cache, "feed-pool", 30*time.Minute, func() ([]model.Song, error) {
+	pool, err := s.cachedSongs("feed-pool", func() ([]model.Song, error) {
 		lists, err := s.TopLists(FeedSource)
 		if err != nil {
 			return nil, err
@@ -175,7 +175,7 @@ func (s *Service) Feed(page int) ([]model.Song, error) {
 	end := min(start+feedPageSize, len(pool))
 	out := append([]model.Song(nil), pool[start:end]...)
 	if start == 0 {
-		// 第一首放预热时确认可直接播放的歌（无需换源），打开推荐页后能最快开始播放
+		// 优先复用已验证的完整音源；没有结果时优先非会员曲目。
 		s.putFastFirst(out, "feed")
 	}
 	return out, nil

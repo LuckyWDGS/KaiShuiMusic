@@ -67,6 +67,7 @@ function saveServer() {
       <h3>关于</h3>
       <p>开水音乐 v{{ version }} · 免登录，打开即听</p>
       <p v-if="!app" class="hint">数据目录：{{ dataDir }}</p>
+      <p class="hint">补充音源由 <a href="https://music.gdstudio.xyz/" target="_blank" rel="noopener noreferrer">GD音乐台（music.gdstudio.xyz）</a> 提供。</p>
       <p class="hint">
         音乐源能力基于开源项目
         <a href="https://github.com/guohuiyuan/go-music-dl" target="_blank">go-music-dl</a>

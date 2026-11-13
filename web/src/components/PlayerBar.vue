@@ -27,6 +27,7 @@ const modeTitle = computed(() => ({ list: '列表循环', single: '单曲循环'
 const volIcon = computed(() => (player.muted || player.volume === 0 ? VolumeX : player.volume < 0.5 ? Volume1 : Volume2))
 /** 只有在拿不到完整音源、只能试听片段时才提示 */
 const previewOnly = computed(() => !!player.resolved?.preview)
+const usesGDStudio = computed(() => player.resolved?.song.extra?.playback_provider === 'gdstudio')
 const timeText = computed(() => `${formatTime(player.currentTime)} / ${formatTime(player.duration)}`)
 
 function dislike() {
@@ -78,6 +79,7 @@ function onWheelVolume(e: WheelEvent) {
     </div>
 
     <div class="right">
+      <a v-if="usesGDStudio" class="pill provider" href="https://music.gdstudio.xyz/" target="_blank" rel="noopener noreferrer" title="播放地址由 GD音乐台 提供">GD音乐台</a>
       <span v-if="previewOnly" class="pill" title="这首歌暂无完整音源，只能试听片段">试听</span>
       <button class="icon-btn text" :class="{ active: player.showNowPlaying }" title="歌词" @click="player.showNowPlaying = !player.showNowPlaying">词</button>
       <button class="icon-btn" :title="modeTitle" @click="player.cycleMode()"><component :is="modeIcon" :size="20" /></button>
@@ -136,6 +138,8 @@ function onWheelVolume(e: WheelEvent) {
   font-size: 12px; font-weight: 700; white-space: nowrap; margin-right: 6px; cursor: default;
 }
 .text { font-size: 17px; font-weight: 700; }
+.provider { color: var(--text-2); text-decoration: none; cursor: pointer; }
+.provider:hover { color: var(--text); }
 .icon-btn.active { color: var(--text); background: var(--bg-active); }
 .volume { position: relative; }
 .vol-pop { position: absolute; bottom: 42px; left: 50%; transform: translateX(-50%); display: none; padding-bottom: 6px; }

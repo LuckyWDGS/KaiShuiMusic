@@ -13,8 +13,12 @@ $version = (Get-Content VERSION -Raw).Trim()
 
 Write-Host '==> 构建前端' -ForegroundColor Cyan
 Push-Location web
-if (-not (Test-Path node_modules)) { npm install }
+if (-not (Test-Path node_modules)) {
+    npm install
+    if ($LASTEXITCODE) { throw '前端依赖安装失败' }
+}
 npm run build
+if ($LASTEXITCODE) { throw '前端构建失败，停止发布以免嵌入旧页面' }
 Pop-Location
 
 Write-Host '==> 构建后端' -ForegroundColor Cyan
@@ -22,10 +26,20 @@ Push-Location server
 # 修改了 winres/ 下的图标或清单时重新生成资源（需要 go install github.com/tc-hib/go-winres@latest）
 $winres = Get-Command go-winres -ErrorAction SilentlyContinue
 if (-not $winres) { $winres = Get-Command (Join-Path $PSScriptRoot '..\_dependencies\gobin\go-winres.exe') -ErrorAction SilentlyContinue }
-if ($winres) { & $winres.Source make --in winres\winres.json --out cmd\kaishui-desktop\rsrc --product-version $version --file-version $version }
+if ($winres) {
+    & $winres.Source make --in winres\winres.json --out cmd\kaishui-desktop\rsrc --product-version $version --file-version $version
+    if ($LASTEXITCODE) { throw 'Windows 版本资源生成失败' }
+}
 $versionFlag = "-X github.com/LuckyWDGS/KaiShuiMusic/server/internal/api.Version=$version"
 go build -trimpath -ldflags "-s -w -H windowsgui $versionFlag" -o ..\dist\KaiShuiMusic.exe .\cmd\kaishui-desktop
+if ($LASTEXITCODE) { throw 'Windows 桌面版构建失败' }
 go build -trimpath -ldflags "-s -w $versionFlag" -o ..\dist\kaishui.exe .\cmd\kaishui
+if ($LASTEXITCODE) { throw 'Windows 服务版构建失败' }
 Pop-Location
+Copy-Item -LiteralPath 'dist\KaiShuiMusic.exe' -Destination "dist\KaiShuiMusic-$version.exe" -Force
+# 旧交付曾使用 full 文件名，已有这个入口时同步更新，避免继续打开旧播放器。
+if (Test-Path -LiteralPath 'dist\KaiShuiMusic-full.exe') {
+    Copy-Item -LiteralPath 'dist\KaiShuiMusic.exe' -Destination 'dist\KaiShuiMusic-full.exe' -Force
+}
 
 Write-Host '==> 完成：dist\KaiShuiMusic.exe' -ForegroundColor Green

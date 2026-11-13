@@ -84,6 +84,7 @@ export interface Resolved {
   song: Song
   preview: boolean
   switched: boolean
+  expires_at?: number
 }
 
 export interface SourceInfo {

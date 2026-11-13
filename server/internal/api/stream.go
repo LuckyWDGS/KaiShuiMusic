@@ -2,7 +2,11 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -12,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/music"
 	"github.com/guohuiyuan/go-music-dl/core"
 	"github.com/guohuiyuan/music-lib/model"
 	"github.com/guohuiyuan/music-lib/soda"
@@ -21,13 +26,19 @@ import (
 // 逻辑移植自 go-music-dl 的 /download?stream=1。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	duration, err := strconv.Atoi(q.Get("duration"))
+	if q.Get("duration") != "" && (err != nil || duration < 0 || duration > 24*60*60) {
+		http.Error(w, "invalid duration", http.StatusBadRequest)
+		return
+	}
 	song := &model.Song{
-		ID:     q.Get("id"),
-		Source: q.Get("source"),
-		Name:   q.Get("name"),
-		Artist: q.Get("artist"),
-		Album:  q.Get("album"),
-		Cover:  q.Get("cover"),
+		ID:       q.Get("id"),
+		Source:   q.Get("source"),
+		Name:     q.Get("name"),
+		Artist:   q.Get("artist"),
+		Album:    q.Get("album"),
+		Cover:    q.Get("cover"),
+		Duration: duration,
 	}
 	if raw := q.Get("extra"); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &song.Extra)
@@ -36,83 +47,182 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing params", http.StatusBadRequest)
 		return
 	}
+	key := streamCacheKey(*song)
+	if s.diskAudio.serve(w, r, key) {
+		return
+	}
+	verified, err := s.music.VerifyPlaybackContext(r.Context(), *song)
+	if music.IsPlaybackTransient(err) {
+		http.Error(w, "audio source temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil || verified.URL == "" {
+		http.Error(w, "no complete audio source", http.StatusNotFound)
+		return
+	}
+	song = &verified
+	key = streamCacheKey(verified)
+	capture, releaseCapture := s.captureAudio(*song, key)
+	defer releaseCapture()
 
-	var downloadURL string
 	if song.Source == "soda" {
-		info, err := s.music.SodaInfo(song)
+		info, err := s.music.SodaInfoContext(r.Context(), song)
 		if err != nil {
 			http.Error(w, "soda info error", http.StatusBadGateway)
 			return
 		}
+		if info.Preview || info.URL != song.URL || !s.music.IsVerifiedFull(*song) {
+			http.Error(w, "no complete audio source", http.StatusNotFound)
+			return
+		}
 		if strings.TrimSpace(info.PlayAuth) != "" {
 			// 加密音频需要整段下载后解密，缓存最近几首，避免拖动进度时重复下载
-			data, err := s.audio.load(song.Source+":"+song.ID, func() ([]byte, error) { return fetchSodaAudio(info) })
+			data, err := s.audio.load(r.Context(), audioMemoryKey(*song), func(ctx context.Context) ([]byte, error) { return fetchSodaAudio(ctx, info) })
 			if err != nil {
 				http.Error(w, "soda stream error", http.StatusBadGateway)
 				return
 			}
-			w.Header().Set("Content-Type", core.AudioMimeByExt(core.DetectAudioExt(data)))
-			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
-			return
-		}
-		// 明文音频直接流式转发，起播更快
-		downloadURL = info.URL
-	} else {
-		u, err := s.music.PlayURL(song)
-		if err != nil {
-			http.Error(w, "failed to get url", http.StatusNotFound)
-			return
-		}
-		downloadURL = u
-	}
-
-	rangeHeader := r.Header.Get("Range")
-	// 汽水 CDN 原生支持 Range，直接转发；其它平台先探测，处理不支持 Range 的情况
-	if song.Source != "soda" {
-		rf, handled, err := core.NewSourceRangeFetch(downloadURL, song.Source, rangeHeader)
-		if err != nil {
-			http.Error(w, "upstream range error", http.StatusBadGateway)
-			return
-		}
-		if handled {
-			ext := strings.TrimPrefix(strings.ToLower(rf.Ext), ".")
-			if ext == "" {
-				ext = "mp3"
-			}
-			w.Header().Set("Content-Type", core.AudioMimeByExt(ext))
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Length", strconv.FormatInt(rf.ContentLength, 10))
-			if rf.ContentRange != "" {
-				w.Header().Set("Content-Range", rf.ContentRange)
-			}
-			w.WriteHeader(rf.StatusCode)
-			_ = rf.WriteTo(w)
+			s.serveDecryptedAudioCaptured(w, r, *song, key, data, capture)
 			return
 		}
 	}
 
-	req, err := core.BuildSourceRequest(http.MethodGet, downloadURL, song.Source, rangeHeader)
+	// 使用刚验证的同一个地址，不能再取一次 URL 而播放未经验证的替代流。
+	proxyAudioCaptured(w, r, song.URL, song.Source, capture)
+}
+
+// Reserve the bounded disk capture before acquiring its proof lease. Explicit
+// invalidation can then revoke either side of the authorization/begin boundary.
+func (s *Server) captureAudio(song model.Song, key string) (*audioCapture, func()) {
+	capture := s.diskAudio.capture(key, song.URL)
+	if capture == nil {
+		return nil, func() {}
+	}
+	lease := s.music.AcquirePlaybackLease(song)
+	if lease == nil {
+		capture.release()
+		return nil, func() {}
+	}
+	capture.valid = func() bool { return lease.Valid(song) }
+	capture.guard = func(commit func()) bool { return lease.Guard(song, commit) }
+	return capture, func() { capture.release(); lease.Release() }
+}
+
+// 官方整曲元数据不能代替实际解密结果的容器校验。必须在写出响应头和
+// 任何音频字节前检查，隐藏试听、截断与未知格式不能被播放或再次缓存。
+func (s *Server) serveDecryptedAudio(w http.ResponseWriter, r *http.Request, song model.Song, key string, data []byte) {
+	capture, release := s.captureAudio(song, key)
+	defer release()
+	s.serveDecryptedAudioCaptured(w, r, song, key, data, capture)
+}
+
+func (s *Server) serveDecryptedAudioCaptured(w http.ResponseWriter, r *http.Request, song model.Song, key string, data []byte, capture *audioCapture) {
+	if !music.CompleteAudio(song, data) {
+		s.music.RevokePlaybackProof(song)
+		s.audio.invalidate(streamCacheKey(song))
+		s.diskAudio.invalidate(key)
+		http.Error(w, "no complete audio source", http.StatusNotFound)
+		return
+	}
+	contentType := core.AudioMimeByExt(core.DetectAudioExt(data))
+	if core.DetectAudioExtBySignature(data) == "" {
+		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "audio/") {
+			contentType = detected
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+	_ = http.NewResponseController(w).Flush()
+	if r.Context().Err() == nil && capture.authorized() {
+		writer := capture.begin(contentType, int64(len(data)))
+		_, _ = writer.Write(data)
+		writer.finish(r.Context().Err() == nil)
+	}
+}
+
+// streamCacheKey keeps a supplemental provider's verified bytes separate from
+// the native platform entry. A platform ID can be identical across providers,
+// while the signed URLs and returned recordings are independent.
+func streamCacheKey(song model.Song) string {
+	key := song.Source + ":" + song.ID
+	if provider := strings.TrimSpace(song.Extra["playback_provider"]); provider != "" {
+		key += ":via:" + provider
+		if provider == "gdstudio" {
+			id := song.Extra["gdstudio_url_id"]
+			if id == "" {
+				id = song.ID
+			}
+			// Always qualify GD bytes, including the default ID. Legacy files
+			// lack this identity and may contain another URL-ID's recording.
+			key += ":url-id:" + url.QueryEscape(id)
+		}
+	}
+	return key
+}
+
+func audioMemoryKey(song model.Song) string {
+	return fmt.Sprintf("%s:url:%x", streamCacheKey(song), sha256.Sum256([]byte(song.URL)))
+}
+
+// 连接复用、连接/响应头限时；读取音频不设整曲总超时，切歌由请求 context 中止。
+var audioHTTPClient = &http.Client{Transport: music.PlaybackTransport}
+
+// 浏览器的 Range 请求直接交给 CDN，省去每次额外探测和 SDK 的 16 路并发分块下载。
+func proxyAudio(w http.ResponseWriter, r *http.Request, downloadURL, source string) {
+	proxyAudioCached(w, r, downloadURL, source, nil, "", false)
+}
+
+func proxyAudioCached(w http.ResponseWriter, r *http.Request, downloadURL, source string, cache *audioFileCache, key string, verified bool) {
+	proxyAudioWithProof(w, r, downloadURL, source, cache, key, func() bool { return verified })
+}
+
+func proxyAudioWithProof(w http.ResponseWriter, r *http.Request, downloadURL, source string, cache *audioFileCache, key string, verified func() bool) {
+	capture := cache.capture(key, downloadURL)
+	defer capture.release()
+	if capture != nil {
+		capture.valid = verified
+		capture.guard = func(commit func()) bool {
+			if !verified() {
+				return false
+			}
+			commit()
+			return true
+		}
+	}
+	proxyAudioCaptured(w, r, downloadURL, source, capture)
+}
+
+func proxyAudioCaptured(w http.ResponseWriter, r *http.Request, downloadURL, source string, capture *audioCapture) {
+	req, err := core.BuildSourceRequest(http.MethodGet, downloadURL, source, r.Header.Get("Range"))
 	if err != nil {
 		http.Error(w, "upstream request error", http.StatusBadGateway)
 		return
 	}
 	req = req.WithContext(r.Context())
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := audioHTTPClient.Do(req)
 	if err != nil {
 		http.Error(w, "upstream stream error", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	for k, v := range resp.Header {
-		switch k {
-		case "Transfer-Encoding", "Date", "Access-Control-Allow-Origin", "Set-Cookie", "Content-Disposition":
-		default:
-			w.Header()[k] = v
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		http.Error(w, "audio source unavailable", http.StatusBadGateway)
+		return
+	}
+	for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+		if value := resp.Header.Get(key); value != "" {
+			w.Header().Set(key, value)
 		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if ct == "" || strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "text/") {
+	if strings.Split(ct, ";")[0] == "video/mp4" {
+		w.Header().Set("Content-Type", "audio/mp4")
+	} else if !strings.HasPrefix(ct, "audio/") {
+		// 部分 QQ CDN 把真实音频标成 form-urlencoded；未知 MIME 也应按
+		// 已知媒体类型或文件扩展名正规化，不能直接交给浏览器解码。
 		ext := core.DetectAudioExtByContentType(ct)
 		if ext == "" {
 			if u, err := url.Parse(downloadURL); err == nil {
@@ -122,24 +232,72 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if ext == "" {
 			ext = "mp3"
 		}
+		if ext == "mp4" {
+			ext = "m4a"
+		}
 		w.Header().Set("Content-Type", core.AudioMimeByExt(ext))
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	// 立即返回响应头和首批字节，小片段无需等默认响应缓冲区填满。
+	_ = http.NewResponseController(w).Flush()
+	var writer *audioFileWriter
+	var destination io.Writer = flushingWriter{w}
+	if size, complete := completeAudioResponse(resp); capture != nil && capture.address == downloadURL && capture.authorized() && complete {
+		initialized := false
+		destination = io.MultiWriter(destination, audioWriteFunc(func(data []byte) (int, error) {
+			// The first audio bytes are already flushed before any disk IO.
+			if !initialized {
+				initialized = true
+				if capture.authorized() {
+					writer = capture.begin(w.Header().Get("Content-Type"), size)
+				}
+			}
+			return writer.Write(data)
+		}))
+	}
+	_, copyErr := io.CopyBuffer(destination, resp.Body, make([]byte, 32*1024))
+	writer.finish(copyErr == nil && r.Context().Err() == nil)
 }
 
-func fetchSodaAudio(info *soda.DownloadInfo) ([]byte, error) {
+type audioWriteFunc func([]byte) (int, error)
+
+func (write audioWriteFunc) Write(data []byte) (int, error) { return write(data) }
+
+type flushingWriter struct{ http.ResponseWriter }
+
+func (w flushingWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	if err == nil {
+		_ = http.NewResponseController(w.ResponseWriter).Flush()
+	}
+	return n, err
+}
+
+func fetchSodaAudio(ctx context.Context, info *soda.DownloadInfo) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	req, err := core.BuildSourceRequest(http.MethodGet, info.URL, "soda", "")
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
+	resp, err := audioHTTPClient.Do(req.WithContext(ctx))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("soda audio status: %d", resp.StatusCode)
+	}
+	// 缓存整曲前限制下载体积，避免异常响应耗尽内存。
+	const maxAudioBytes = 64 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAudioBytes+1))
 	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAudioBytes {
+		return nil, errors.New("音频文件过大")
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	// 公开试听路径返回明文音频（无 play_auth），会员整曲需要解密
@@ -153,51 +311,144 @@ func fetchSodaAudio(info *soda.DownloadInfo) ([]byte, error) {
 type audioCache struct {
 	mu      sync.Mutex
 	max     int
+	size    int
 	order   []string
 	items   map[string][]byte
-	loading map[string]*sync.WaitGroup
+	loading map[string]*audioCall
+	slots   chan struct{}
+}
+
+type audioCall struct {
+	done        chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	waiters     int // 由 audioCache.mu 保护
+	finished    bool
+	invalidated bool
+	data        []byte
+	err         error
 }
 
 func newAudioCache(max int) *audioCache {
-	return &audioCache{max: max, items: map[string][]byte{}, loading: map[string]*sync.WaitGroup{}}
+	return &audioCache{max: max, items: map[string][]byte{}, loading: map[string]*audioCall{}, slots: make(chan struct{}, 2)}
 }
 
-func (c *audioCache) load(key string, fetch func() ([]byte, error)) ([]byte, error) {
+// 删除完整曲目及其各 URL 的旧解密结果，也中止在途下载。加载器完成时仍需
+// 比较 call 身份，因此不响应取消的旧请求也不能重新写回或覆盖恢复后的音频。
+func (c *audioCache) invalidate(key string) {
+	if c == nil {
+		return
+	}
+	matches := func(candidate string) bool { return candidate == key || strings.HasPrefix(candidate, key+":url:") }
+	var cancel []context.CancelFunc
+	c.mu.Lock()
+	for cached, data := range c.items {
+		if matches(cached) {
+			delete(c.items, cached)
+			c.size -= len(data)
+		}
+	}
+	order := c.order[:0]
+	for _, cached := range c.order {
+		if !matches(cached) {
+			order = append(order, cached)
+		}
+	}
+	c.order = order
+	for pending, call := range c.loading {
+		if matches(pending) {
+			delete(c.loading, pending)
+			call.invalidated = true
+			cancel = append(cancel, call.cancel)
+		}
+	}
+	c.mu.Unlock()
+	for _, stop := range cancel {
+		stop()
+	}
+}
+
+// 同曲共享一次下载；一个 Range 请求结束不会中断其它等待者，最后一个等待者
+// 取消时则立即停止真实下载，避免已切走的歌曲继续占带宽、内存和下载槽位。
+func (c *audioCache) load(ctx context.Context, key string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	if data, ok := c.items[key]; ok {
 		c.mu.Unlock()
 		return data, nil
 	}
-	// 同一首歌并发请求（浏览器常会同时发多个 Range 请求）只下载一次
-	if wg, ok := c.loading[key]; ok {
-		c.mu.Unlock()
-		wg.Wait()
-		c.mu.Lock()
-		data, ok := c.items[key]
-		c.mu.Unlock()
-		if ok {
-			return data, nil
-		}
-		return fetch()
+	call, exists := c.loading[key]
+	if !exists {
+		work, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		call = &audioCall{done: make(chan struct{}), ctx: work, cancel: cancel}
+		c.loading[key] = call
 	}
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	c.loading[key] = wg
+	call.waiters++
 	c.mu.Unlock()
+	defer c.releaseWaiter(key, call)
+	if !exists {
+		go func() {
+			defer func() {
+				if p := recover(); p != nil {
+					call.err = fmt.Errorf("音频加载失败: %v", p)
+				}
+				c.mu.Lock()
+				call.finished = true
+				if call.invalidated {
+					call.data, call.err = nil, context.Canceled
+				}
+				// 取消的旧下载不能删除或覆盖重新请求同曲时创建的新下载。
+				if c.loading[key] == call {
+					delete(c.loading, key)
+					if call.err == nil && call.ctx.Err() == nil && c.max > 0 && len(call.data) <= 64<<20 {
+						c.items[key] = call.data
+						c.size += len(call.data)
+						c.order = append(c.order, key)
+						for len(c.order) > c.max || c.size > 64<<20 {
+							oldest := c.order[0]
+							c.size -= len(c.items[oldest])
+							delete(c.items, oldest)
+							c.order = c.order[1:]
+						}
+					}
+				}
+				c.mu.Unlock()
+				call.cancel()
+				close(call.done)
+			}()
+			select {
+			case <-call.ctx.Done():
+				call.err = call.ctx.Err()
+				return
+			case c.slots <- struct{}{}:
+			}
+			defer func() { <-c.slots }()
+			if err := call.ctx.Err(); err != nil {
+				call.err = err
+				return
+			}
+			call.data, call.err = fetch(call.ctx)
+		}()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		return call.data, call.err
+	}
+}
 
-	data, err := fetch()
-
+func (c *audioCache) releaseWaiter(key string, call *audioCall) {
 	c.mu.Lock()
-	delete(c.loading, key)
-	if err == nil {
-		c.items[key] = data
-		c.order = append(c.order, key)
-		for len(c.order) > c.max {
-			delete(c.items, c.order[0])
-			c.order = c.order[1:]
-		}
+	call.waiters--
+	stop := call.waiters == 0 && !call.finished
+	if stop && c.loading[key] == call {
+		delete(c.loading, key)
 	}
 	c.mu.Unlock()
-	wg.Done()
-	return data, err
+	if stop {
+		call.cancel()
+	}
 }

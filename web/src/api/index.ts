@@ -5,6 +5,13 @@ import type {
 
 const BASE_KEY = 'kaishui.serverBase'
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly retryable = false) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
 export function getServerBase(): string {
   try {
     return localStorage.getItem(BASE_KEY) || ''
@@ -29,13 +36,42 @@ function url(path: string, params?: Record<string, string | number | undefined>)
   return `${getServerBase()}/api${path}${q ? `?${q}` : ''}`
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isResolved(value: unknown): value is Resolved {
+  if (!isRecord(value) || !isRecord(value.song)) return false
+  return typeof value.song.id === 'string' && value.song.id.trim().length > 0
+    && typeof value.song.source === 'string' && value.song.source.trim().length > 0
+    && typeof value.preview === 'boolean' && typeof value.switched === 'boolean'
+    && (value.expires_at === undefined || typeof value.expires_at === 'number' && Number.isFinite(value.expires_at))
+}
+
 async function request<T>(path: string, init?: RequestInit & { params?: Record<string, string | number | undefined> }): Promise<T> {
-  const res = await fetch(url(path, init?.params), {
-    ...init,
-    headers: init?.body ? { 'Content-Type': 'application/json' } : undefined,
-  })
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error((data as { error?: string }).error || `请求失败 (${res.status})`)
+  let res: Response
+  try {
+    res = await fetch(url(path, init?.params), {
+      ...init,
+      headers: init?.body ? { 'Content-Type': 'application/json' } : undefined,
+    })
+  } catch (error) {
+    if (init?.signal?.aborted || (error as Error)?.name === 'AbortError') throw error
+    throw new ApiError('网络连接暂时失败，请重试', 0, true)
+  }
+  let data: unknown
+  try {
+    data = await res.json()
+  } catch (error) {
+    if (init?.signal?.aborted || (error as Error)?.name === 'AbortError') throw error
+    // 连接成功后正文也可能中断；不能把它变成可缓存的空成功结果。
+    throw new ApiError('服务响应暂时异常，请重试', res.status, true)
+  }
+  if (!res.ok) {
+    const failure = isRecord(data) ? data : {}
+    throw new ApiError(typeof failure.error === 'string' && failure.error || `请求失败 (${res.status})`, res.status,
+      failure.retryable === true || res.status === 429 || res.status === 503)
+  }
   return data as T
 }
 
@@ -68,7 +104,13 @@ export const api = {
     }
   },
 
-  resolve: (song: Song) => post<Resolved>('/resolve', song),
+  async resolve(song: Song, signal?: AbortSignal, failed?: Song): Promise<Resolved> {
+    const result = await request<unknown>('/resolve', {
+      method: 'POST', signal, body: JSON.stringify({ ...song, failed }),
+    })
+    if (!isResolved(result)) throw new ApiError('音源解析响应异常，请重试', 200, true)
+    return result
+  },
   lyric: (song: Song) => post<{ lyric: string }>('/lyric', song),
 
   library: () => request<LibraryData>('/library'),
@@ -101,6 +143,7 @@ export function streamUrl(song: Song) {
     name: song.name,
     artist: song.artist,
     album: song.album,
+    duration: song.duration,
     extra: song.extra ? JSON.stringify(song.extra) : undefined,
   })
 }

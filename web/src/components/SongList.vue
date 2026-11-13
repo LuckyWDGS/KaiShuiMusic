@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 歌曲表格（参照汽水音乐）：# / 喜欢 / 歌曲 / 歌手 / 专辑 / 时长 / ⋯
-import { getCurrentInstance } from 'vue'
+import { getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, watch } from 'vue'
 import { Heart, Play, AudioLines, MoreHorizontal } from 'lucide-vue-next'
 import type { Song } from '@/types'
 import { usePlayer } from '@/stores/player'
@@ -16,6 +16,22 @@ const removable = !!getCurrentInstance()?.vnode.props?.onRemove
 const player = usePlayer()
 const lib = useLibrary()
 const { openSongMenu } = useSongActions()
+
+let visible = true
+let preparedFirst = ''
+let cancelPreparation = () => {}
+function prepareFirst() {
+  if (!visible) return
+  const first = props.songs[0] ? songKey(props.songs[0]) : ''
+  if (first !== preparedFirst) cancelPreparation()
+  preparedFirst = first
+  cancelPreparation = player.prepareList(props.songs)
+}
+// 首批搜索 / 歌单数据一到便准备待播音源；追加结果复用原请求，离开页面取消。
+watch(() => props.songs.slice(0, 8).map(songKey).join('|'), prepareFirst, { immediate: true })
+onActivated(() => { visible = true; prepareFirst() })
+onDeactivated(() => { visible = false; cancelPreparation(); preparedFirst = '' })
+onBeforeUnmount(() => cancelPreparation())
 
 const isCurrent = (s: Song) => !!player.current && songKey(player.current) === songKey(s)
 const playAt = (i: number) => player.playList(props.songs, i, 'list', props.source)

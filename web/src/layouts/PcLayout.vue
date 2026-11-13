@@ -89,8 +89,8 @@ const mine = [
         </div>
         <SearchBox class="search" />
         <div class="top-right">
-          <button class="svip-pill" title="开水音乐全部歌曲免费畅听" @click="toast('开水音乐全部歌曲免费畅听，无需开通会员')">
-            <Crown :size="13" />SVIP 畅听中
+          <button class="svip-pill" title="自动匹配可播放的完整音源" @click="toast('仅播放完整音源，暂时不可用时跳过或提示重试')">
+            <Crown :size="13" />多源畅听
           </button>
           <RouterLink to="/settings" class="icon-btn" title="设置" @click="player.showNowPlaying = false"><Settings :size="18" /></RouterLink>
           <template v-if="desktop">

@@ -107,9 +107,9 @@ func (s *Service) fetchStations() (*Stations, error) {
 	return st, nil
 }
 
-// StationSongs 返回频道的歌曲（已随机打散，第一首优先选无需换源的非会员歌曲，点开即播）。
+// StationSongs 返回频道歌曲；列表跨重启复用，首曲优先选择已验证的完整音源。
 func (s *Service) StationSongs(kind, id string) ([]model.Song, error) {
-	songs, err := cached(s.cache, "station:"+kind+":"+id, 30*time.Minute, func() ([]model.Song, error) {
+	songs, err := s.cachedSongs("station:"+kind+":"+id, func() ([]model.Song, error) {
 		return s.fetchStationSongs(kind, id)
 	})
 	if err != nil {
@@ -122,62 +122,26 @@ func (s *Service) StationSongs(kind, id string) ([]model.Song, error) {
 	return out, nil
 }
 
-// putFastFirst 把预热时确认可直接播放的歌曲放到第一首
-func (s *Service) putFastFirst(songs []model.Song, key string) {
-	v, ok := s.fastStart.Load(key)
-	if !ok {
-		return
-	}
+// 不再逐首联网检查。预取命中的完整解析优先，其次选择非会员歌曲。
+func (s *Service) putFastFirst(songs []model.Song, _ string) {
+	first := -1
 	for i, song := range songs {
-		if song.ID == v.(string) {
+		if result, ok := s.playback.cachedResolved(song); ok && !result.Preview {
 			songs[0], songs[i] = songs[i], songs[0]
 			return
 		}
+		if first < 0 && !song.IsVIP {
+			first = i
+		}
+	}
+	if first > 0 {
+		songs[0], songs[first] = songs[first], songs[0]
 	}
 }
 
-// findFastStart 在前几首里找一首汽水能直接播放完整版的歌（不用换源，点开即播），记录下来。
-// 只查汽水播放地址（约 1 秒，结果缓存），不触发较慢的换源搜索。
-func (s *Service) findFastStart(songs []model.Song, key string) {
-	if _, ok := s.fastStart.Load(key); ok {
-		return
-	}
-	for i := 0; i < len(songs) && i < 8; i++ {
-		song := songs[i]
-		if song.Source != "soda" {
-			continue
-		}
-		if info, err := s.SodaInfo(&song); err == nil && !info.Preview {
-			s.fastStart.Store(key, song.ID)
-			return
-		}
-	}
-}
-
-// WarmStations 后台预热：频道列表和所有频道的歌曲，打开听歌模式、点选频道时无需等待
+// WarmStations 仅预热频道列表，不批量取所有频道歌曲的播放地址。
 func (s *Service) WarmStations() {
-	st, err := s.Stations()
-	if err != nil {
-		return
-	}
-	sem := make(chan struct{}, 3)
-	var wg sync.WaitGroup
-	for _, list := range [][]Station{st.Common, st.More} {
-		for _, station := range list {
-			if station.Kind == "local" {
-				continue
-			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer func() { <-sem; wg.Done() }()
-				if songs, err := s.StationSongs(station.Kind, station.ID); err == nil {
-					s.findFastStart(songs, "station:"+station.Kind+":"+station.ID)
-				}
-			}()
-		}
-	}
-	wg.Wait()
+	_, _ = s.Stations()
 }
 
 func (s *Service) fetchStationSongs(kind, id string) ([]model.Song, error) {
