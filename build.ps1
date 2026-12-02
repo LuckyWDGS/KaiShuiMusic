@@ -1,6 +1,6 @@
 # 构建开水音乐 PC 版（Windows），手机 APP 见 build-android.ps1
 # 产物：dist\KaiShuiMusic.exe（桌面版，双击运行）、dist\kaishui.exe（服务版，浏览器 / 手机 / 电视访问）
-# 依赖：Node.js 18+、Go 1.25+（未加入 PATH 时自动尝试 ..\_dependencies\go）
+# 依赖：Node.js 20.19+、Go 1.27+（未加入 PATH 时自动尝试 ..\_dependencies\go）
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 

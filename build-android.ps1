@@ -1,6 +1,6 @@
 # 构建开水音乐安卓 APP
 # 产物：dist\KaiShuiMusic-<版本>.apk
-# 依赖：Node.js 18+、Go 1.25+、JDK 17、Android SDK（ANDROID_HOME）和 NDK、gomobile
+# 依赖：Node.js 20.19+、Go 1.27+、JDK 17、Android SDK（ANDROID_HOME）和 NDK、gomobile
 #   go install golang.org/x/mobile/cmd/gomobile@latest; go install golang.org/x/mobile/cmd/gobind@latest
 # 发布签名：android\keystore.properties（storeFile、storePassword、keyAlias、keyPassword），没有时使用调试签名
 $ErrorActionPreference = 'Stop'
