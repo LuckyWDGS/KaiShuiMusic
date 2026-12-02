@@ -12,6 +12,8 @@ import (
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/appdata"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/library"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/music"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/plugin"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/provider"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/webui"
 	"github.com/guohuiyuan/go-music-dl/core"
 )
@@ -35,9 +37,18 @@ func Start(opts Options) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("打开音乐库失败: %w", err)
 	}
+	// 插件与遗留来源通过同一个注册表并存；插件加载失败只记录日志并显示在
+	// 插件列表里，不影响启动。
+	registry := provider.NewRegistry()
+	plugins := plugin.NewManager(filepath.Join(dataDir, "data", "plugins"), registry)
+	plugins.SetAppVersion(api.Version)
+	if err := plugins.LoadAll(); err != nil {
+		log.Printf("加载插件失败: %v", err)
+	}
 	svc := music.NewService(filepath.Join(dataDir, "data", "cache"))
+	svc.SetProviders(registry)
 	go svc.Warmup()
-	srv := api.New(svc, lib, webui.FS(), dataDir)
+	srv := api.New(svc, lib, webui.FS(), dataDir, plugins)
 
 	ln, err := net.Listen("tcp", opts.Addr)
 	if err != nil && opts.FallbackAddr != "" {

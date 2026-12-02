@@ -68,7 +68,7 @@ func TestStreamCacheKeySeparatesSupplementalProvider(t *testing.T) {
 
 func TestServerUsesFreshFullAudioCacheVersion(t *testing.T) {
 	dir := t.TempDir()
-	server := New(music.NewService(""), nil, nil, dir)
+	server := New(music.NewService(""), nil, nil, dir, nil)
 	if server.diskAudio.dir != filepath.Join(dir, "data", "cache", "audio-v2") {
 		t.Fatal("old audio cache must not bypass stricter verification")
 	}

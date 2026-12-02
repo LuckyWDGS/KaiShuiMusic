@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -273,5 +275,155 @@ func TestAudioFileCacheConcurrentWritersShareOneReservation(t *testing.T) {
 	workers.Wait()
 	if count != 1 || !cache.has("qq:song") || cache.reserved != 0 || len(cache.writing) != 0 {
 		t.Fatalf("concurrent writers=%d reserved=%d", count, cache.reserved)
+	}
+}
+
+// 旧版本可能把上游的 Content-Type（如 "audio/mpeg, text/html"）写进缓存头；命中时
+// 会原样发出，所以启动时丢弃不在音频白名单内的条目。
+func TestAudioFileCacheDropsEntriesWithUnsafeType(t *testing.T) {
+	dir := t.TempDir()
+	write := func(key, contentType string) string {
+		data := []byte("ID3abcdefghijklmnopqrstuvwxyz")
+		meta, err := json.Marshal(audioFileMetadata{Type: contentType, Size: int64(len(data)), Created: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := make([]byte, audioHeaderSize)
+		copy(header, "KSAUD001")
+		binary.BigEndian.PutUint32(header[8:12], uint32(len(meta)))
+		copy(header[12:], meta)
+		path := filepath.Join(dir, audioFileKey(key)+".audio")
+		if err := os.WriteFile(path, append(header, data...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	bad := write("plugin-evil:1", "audio/mpeg, text/html")
+	xml := write("plugin-evil:2", "audio/x-evil+xml")
+	good := write("qq:1", "audio/mpeg")
+	params := write("qq:2", "audio/flac; charset=binary")
+	cache := newAudioFileCache(dir)
+	if len(cache.entries) != 2 || !cache.has("qq:1") || !cache.has("qq:2") {
+		t.Fatalf("entries = %v, want the two audio entries", cache.entries)
+	}
+	for _, path := range []string{bad, xml} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unsafe entry %s kept: %v", path, err)
+		}
+	}
+	for _, path := range []string{good, params} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 旧条目里的参数不再发出，只发出单一的媒体类型。
+	hit := httptest.NewRecorder()
+	(&Server{diskAudio: cache}).handleStream(hit, httptest.NewRequest(http.MethodGet, "/api/stream?source=qq&id=2", nil))
+	if got := hit.Header().Values("Content-Type"); len(got) != 1 || got[0] != "audio/flac" || hit.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("cached entry headers = %v", hit.Header())
+	}
+}
+
+// 磁盘文件名是缓存键的哈希。原先删除插件后找不到它的条目，换装同 ID 的另一个
+// 平台时，新平台同 ID 的歌曲命中旧平台的录音。现在条目记录来源，重启后也能按
+// 来源清除，进行中的写入也不会再提交；其他来源不受影响。
+func TestAudioFileCachePurgesOneSourceAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("ID3audio")
+	cache := newAudioFileCache(dir)
+	cache.store("plugin-fm:1001", "audio/mpeg", data)
+	cache.store("plugin-fm2:1001", "audio/mpeg", data)
+	cache.store("qq:1001", "audio/mpeg", data)
+
+	cache = newAudioFileCache(dir)
+	writer := cache.begin("plugin-fm:1002", "audio/mpeg", int64(len(data)))
+	_, _ = writer.Write(data)
+	capture := cache.capture("plugin-fm:1003", "https://cdn.example/1003.mp3")
+	capture.valid = func() bool { return true }
+	cache.purgeSource("plugin-fm")
+	writer.finish(true)
+	if w := capture.begin("audio/mpeg", int64(len(data))); w != nil {
+		_, _ = w.Write(data)
+		w.finish(true)
+	}
+	capture.release()
+
+	for key, want := range map[string]bool{"plugin-fm:1001": false, "plugin-fm:1002": false, "plugin-fm:1003": false, "plugin-fm2:1001": true, "qq:1001": true} {
+		if got := cache.has(key); got != want {
+			t.Errorf("has(%s) = %v, want %v", key, got, want)
+		}
+	}
+	if again := newAudioFileCache(dir); again.has("plugin-fm:1001") || !again.has("qq:1001") || len(again.entries) != 2 {
+		t.Fatalf("after restart: %d entries", len(again.entries))
+	}
+}
+
+// blockedAudioWriter holds a cache hit open like a player that is still
+// reading: its first Write waits until release is closed.
+type blockedAudioWriter struct {
+	header  http.Header
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	body    bytes.Buffer
+}
+
+func newBlockedAudioWriter() *blockedAudioWriter {
+	return &blockedAudioWriter{header: http.Header{}, started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *blockedAudioWriter) Header() http.Header { return w.header }
+func (w *blockedAudioWriter) WriteHeader(int)     {}
+func (w *blockedAudioWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return w.body.Write(p)
+}
+
+// 正在读的缓存文件不能立即删除，要等读完。删除插件（或解码失败）时若这首歌还在
+// 播放，读完之前退出应用，文件头完好，下次启动又被当作有效条目载入：同 ID 的
+// 新平台命中旧平台的录音。现在作废时先改坏文件头，启动时按损坏文件丢弃。
+func TestAudioFileCacheDiscardWithActiveReaderSurvivesRestart(t *testing.T) {
+	data := []byte("ID3abcdefghijklmnopqrstuvwxyz")
+	for _, tc := range []struct {
+		name    string
+		key     string
+		discard func(*audioFileCache)
+	}{
+		{"purge-source", "plugin-x:1", func(c *audioFileCache) { c.purgeSource("plugin-x"); c.purgeSource("plugin-x") }},
+		{"invalidate", "qq:1", func(c *audioFileCache) { c.invalidate("qq:1") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := newAudioFileCache(dir)
+			cache.store(tc.key, "audio/mpeg", data)
+			cache.store("kugou:1", "audio/mpeg", data)
+			w := newBlockedAudioWriter()
+			var hit atomic.Bool
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				hit.Store(cache.serve(w, httptest.NewRequest(http.MethodGet, "/", nil), tc.key))
+			}()
+			var release sync.Once
+			finish := func() { release.Do(func() { close(w.release) }); <-served }
+			defer finish() // the file must be closed before TempDir is removed
+			<-w.started
+			tc.discard(cache)
+			if cache.has(tc.key) {
+				t.Fatal("discarded entry still hit in process")
+			}
+			// The process exits before the reader ends: the next start indexes the directory.
+			if restarted := newAudioFileCache(dir); restarted.has(tc.key) || !restarted.has("kugou:1") {
+				t.Fatalf("after restart: has(%s) = %v, has(kugou:1) = %v", tc.key, restarted.has(tc.key), restarted.has("kugou:1"))
+			}
+			finish()
+			if !hit.Load() || !bytes.Equal(w.body.Bytes(), data) {
+				t.Fatalf("active reader got %q", w.body.Bytes())
+			}
+			if _, err := os.Stat(filepath.Join(dir, audioFileKey(tc.key)+".audio")); !os.IsNotExist(err) {
+				t.Fatalf("file kept after the reader ended: %v", err)
+			}
+		})
 	}
 }

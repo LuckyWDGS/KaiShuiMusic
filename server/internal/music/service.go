@@ -37,6 +37,8 @@ type Service struct {
 	cacheDir   string // 磁盘缓存目录（频道列表等），为空则不落盘
 	playback   *playbackResolver
 	refreshing sync.Map // 只刷新已打开的歌曲列表，不批量解析所有频道
+	// songSearch 取内置平台的歌曲搜索函数；为 nil 时使用 core.GetSearchFunc（测试可替换）。
+	songSearch func(string) core.SearchFunc
 }
 
 func NewService(cacheDir string) *Service {
@@ -282,7 +284,8 @@ func (s *Service) Search(ctx context.Context, keyword, searchType string, source
 		case "album":
 			sources = DefaultAlbumSources
 		default:
-			sources = DefaultSongSources
+			// 歌曲搜索包含所有已启用且可搜索的插件；歌单 / 专辑搜索暂不包含插件。
+			sources = append(append([]string(nil), DefaultSongSources...), pluginSearchers(s.playback.registry())...)
 		}
 	}
 	return firstCome(ctx, sources, func(src string) SearchChunk { return s.searchSource(src, searchType, keyword) }, emit)
@@ -312,6 +315,14 @@ func (s *Service) searchSource(src, searchType, keyword string) SearchChunk {
 	key := fmt.Sprintf("search:%s:%s:%s", searchType, src, keyword)
 	chunk, _ := cached(s.cache, key, 10*time.Minute, func() (SearchChunk, error) {
 		out := SearchChunk{Source: src}
+		if IsPluginSource(src) {
+			if searchType == "playlist" || searchType == "album" {
+				return out, nil
+			}
+			songs, err := s.searchPlugin(src, keyword)
+			out.Songs = songs
+			return out, err
+		}
 		switch searchType {
 		case "playlist", "album":
 			fn := core.GetPlaylistSearchFunc(src)
@@ -328,7 +339,7 @@ func (s *Service) searchSource(src, searchType, keyword string) SearchChunk {
 			out.Playlists = pls
 			return out, err
 		default:
-			fn := core.GetSearchFunc(src)
+			fn := s.songSearchFunc(src)
 			if fn == nil {
 				return out, nil
 			}
@@ -341,6 +352,13 @@ func (s *Service) searchSource(src, searchType, keyword string) SearchChunk {
 		}
 	})
 	return chunk
+}
+
+func (s *Service) songSearchFunc(src string) core.SearchFunc {
+	if s.songSearch != nil {
+		return s.songSearch(src)
+	}
+	return core.GetSearchFunc(src)
 }
 
 func (s *Service) parseLink(link string) (*SearchChunk, error) {
@@ -373,6 +391,9 @@ func (s *Service) parseLink(link string) (*SearchChunk, error) {
 func (s *Service) Lyric(song *model.Song) string {
 	key := "lyric:" + song.Source + ":" + song.ID
 	lrc, _ := cached(s.cache, key, 2*time.Hour, func() (string, error) {
+		if IsPluginSource(song.Source) {
+			return s.pluginLyric(*song)
+		}
 		fn := core.GetLyricFunc(song.Source)
 		if fn == nil {
 			return "", errors.New("unsupported")

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -323,62 +322,6 @@ func TestFullProofDoesNotOutliveOriginalValidation(t *testing.T) {
 	}
 }
 
-func TestAudioDurationParsers(t *testing.T) {
-	wave := testWAV(180)
-	flac := make([]byte, 42)
-	copy(flac, "fLaC")
-	flac[4], flac[7] = 0x80, 34
-	binary.BigEndian.PutUint64(flac[18:26], uint64(44100)<<44|uint64(44100*180))
-	mp4 := func(version byte) []byte {
-		data := make([]byte, 148)
-		binary.BigEndian.PutUint32(data[:4], 16)
-		copy(data[4:8], "ftyp")
-		binary.BigEndian.PutUint32(data[16:20], 128)
-		copy(data[20:24], "mvhd")
-		data[24] = version
-		if version == 0 {
-			binary.BigEndian.PutUint32(data[36:40], 1000)
-			binary.BigEndian.PutUint32(data[40:44], 180000)
-		} else {
-			binary.BigEndian.PutUint32(data[44:48], 1000)
-			binary.BigEndian.PutUint64(data[48:56], 180000)
-		}
-		return data
-	}
-	mp3 := make([]byte, 417*12)
-	for pos := 0; pos < len(mp3); pos += 417 {
-		copy(mp3[pos:], []byte{0xff, 0xfb, 0x90, 0x00})
-	}
-	xing := bytes.Clone(mp3)
-	copy(xing[36:], "Xing")
-	binary.BigEndian.PutUint32(xing[40:], 3)
-	frames := uint32(6891)
-	binary.BigEndian.PutUint32(xing[44:], frames)
-	binary.BigEndian.PutUint32(xing[48:], 2880000)
-	for _, tc := range []struct {
-		name string
-		data []byte
-		size int64
-		want float64
-	}{
-		{"wav", wave, int64(len(wave)), 180},
-		{"flac", flac, 10000000, 180},
-		{"m4a v0", mp4(0), 4000000, 180},
-		{"m4a v1", mp4(1), 4000000, 180},
-		{"mp3 cbr", mp3, 2880000, 180},
-		{"mp3 xing", xing, 2880000, float64(frames) * 1152 / 44100},
-		{"truncated xing", xing, 500000, 0},
-		{"truncated wav", wave[:16384], 500000, 0},
-		{"unknown", []byte("ID3broken"), 5000000, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := audioDuration(tc.data, tc.size, 0); math.Abs(got-tc.want) > 0.001 {
-				t.Fatalf("duration=%f want=%f", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestRetryExcludesFailedTrackButKeepsSamePlatform(t *testing.T) {
 	svc, address := testPlayback(t)
 	svc.playback.download = func(string) func(*model.Song) (string, error) {
@@ -653,24 +596,6 @@ func TestSupplementalNeedsOriginalDurationAndArtist(t *testing.T) {
 			song.Artist = ""
 		}
 		_, _ = svc.Resolve(song)
-	}
-}
-
-func TestVerifiedArtistAliasesAreExact(t *testing.T) {
-	for _, tc := range []struct {
-		left, right string
-		want        bool
-	}{
-		{"Zealot周星星", "周星星", true},
-		{"周星星", "Zealot周星星", true},
-		{"Zealot周星星 / 合作歌手", "周星星", true},
-		{"Another周星星", "周星星", false},
-		{"Zealot周星星", "星星", false},
-		{"周杰伦", "周杰倫", false},
-	} {
-		if got := artistsMatch(tc.left, tc.right); got != tc.want {
-			t.Errorf("%s / %s: got=%v want=%v", tc.left, tc.right, got, tc.want)
-		}
 	}
 }
 

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guohuiyuan/go-music-dl/core"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/match"
 	"github.com/guohuiyuan/music-lib/model"
 )
 
@@ -144,7 +144,7 @@ func validHint(item playbackHint, now time.Time) bool {
 }
 
 func sameHintIdentity(original hintTrack, current model.Song) bool {
-	return trackKey(original.song()) == trackKey(current) && core.NormalizeText(original.Name) == core.NormalizeText(current.Name) && core.NormalizeText(original.Artist) == core.NormalizeText(current.Artist) && (original.Duration == 0 || current.Duration == 0 || core.IntAbs(original.Duration-current.Duration) <= max(5, min(12, original.Duration/25)))
+	return trackKey(original.song()) == trackKey(current) && match.Normalize(original.Name) == match.Normalize(current.Name) && match.Normalize(original.Artist) == match.Normalize(current.Artist) && (original.Duration == 0 || current.Duration == 0 || match.DurationMatches(original.Duration, float64(current.Duration), false))
 }
 
 func (h *playbackHints) lookup(original model.Song) (model.Song, bool) {

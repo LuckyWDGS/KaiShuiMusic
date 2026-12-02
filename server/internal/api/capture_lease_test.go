@@ -190,7 +190,7 @@ func TestProxyPlaybackCaptureRevocationWindows(t *testing.T) {
 				go func() {
 					defer close(done)
 					defer cleanup()
-					proxyAudioCaptured(writer, httptest.NewRequest(http.MethodGet, "/stream", nil), song.URL, song.Source, capture)
+					proxyAudioCaptured(writer, httptest.NewRequest(http.MethodGet, "/stream", nil), server.music, song.URL, song.Source, capture)
 				}()
 				awaitAudio(t, entered)
 				if phase == "during-body" {
@@ -254,7 +254,7 @@ func TestProxyPlaybackCaptureDiscardsCanceledTruncatedAndPartialResponses(t *tes
 			go func() {
 				defer close(done)
 				defer cleanup()
-				proxyAudioCaptured(response, request, song.URL, song.Source, capture)
+				proxyAudioCaptured(response, request, server.music, song.URL, song.Source, capture)
 			}()
 			if kind == "cancel" {
 				awaitAudio(t, started)
