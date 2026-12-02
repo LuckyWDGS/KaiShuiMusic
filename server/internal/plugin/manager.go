@@ -206,18 +206,23 @@ func loadBound(opts options) time.Duration {
 	return opts.loadTimeout + grace + max(opts.loadSlack, 0)
 }
 
-// runBounded runs f on its own goroutine with a context that ends after
-// loadBound(opts), and stops waiting for it when that bound passes
-// (errLoadTimedOut) or ctx ends. Compiling and some built-ins are native code
+// runBounded runs f on its own goroutine and stops waiting for it when
+// loadBound(opts) passes (errLoadTimedOut) or ctx ends; either way f's context
+// is cancelled at that moment. Compiling and some built-ins are native code
 // that observes neither the context nor vm.Interrupt, so this is what keeps
 // startup and install requests bounded. LoadAll and Install use the same
 // bound, so Install never keeps a plugin that every startup would reject as
 // timed out. An abandoned f keeps running until it returns (a compile holds
 // one of the few compile slots meanwhile); its result is then passed to
 // discard.
+//
+// The timer below is the only deadline. f's context deliberately carries none:
+// with the same deadline on both, f could notice it first (say while waiting
+// for a compile slot) and return its own timeout error before the timer fired,
+// so the outcome of a timed-out load depended on scheduling.
 func runBounded[T any](ctx context.Context, opts options, f func(context.Context) T, discard func(T)) (T, error) {
 	bound := loadBound(opts)
-	work, cancel := context.WithTimeout(ctx, bound)
+	work, cancel := context.WithCancel(ctx)
 	ch := make(chan T, 1)
 	go func() { ch <- f(work) }()
 	timer := time.NewTimer(bound)
