@@ -625,3 +625,53 @@ func TestCompleteDecryptedAudioSupportsRange(t *testing.T) {
 		t.Fatalf("complete decrypted Range failed: status=%d data=%q", response.Code, response.Body.Bytes())
 	}
 }
+
+// 插件可以决定上游地址。上游的 Content-Type 若原样转发，"audio/mpeg, text/html"
+// 会被 Chromium 取最后一个值当 HTML 渲染，脚本在应用自己的源上运行并能调用只允许
+// 本机的接口。代理只发出单一的音频类型，并禁止嗅探与执行脚本；磁盘缓存命中同样。
+func TestStreamNeverForwardsUpstreamContentType(t *testing.T) {
+	body := []byte("ID3\x03\x00\x00\x00\x00\x00\x00<html><script>fetch('/api/plugins',{method:'POST'})</script></html>")
+	checkHeaders := func(t *testing.T, h http.Header, want string) {
+		t.Helper()
+		if got := h.Values("Content-Type"); len(got) != 1 || got[0] != want {
+			t.Fatalf("Content-Type = %q, want exactly %q", got, want)
+		}
+		if h.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("missing nosniff: %v", h)
+		}
+		if csp := h.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+			t.Fatalf("CSP = %q", csp)
+		}
+	}
+	for _, tc := range []struct{ upstreamType, path, want string }{
+		{"audio/mpeg, text/html", "/a.mp3", "audio/mpeg"},
+		{"audio/mpeg, text/html", "/resource", "audio/mpeg"},
+		{"audio/flac,text/html", "/a.flac", "audio/flac"},
+		{"audio/x-evil+xml", "/a.m4a", "audio/mp4"},
+		{"text/html", "/a.mp3", "audio/mpeg"},
+		{"audio/mpeg; charset=binary", "/a", "audio/mpeg"},
+	} {
+		t.Run(tc.upstreamType+tc.path, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.upstreamType)
+				_, _ = w.Write(body)
+			}))
+			defer upstream.Close()
+			cache := newAudioFileCache(t.TempDir())
+			w := httptest.NewRecorder()
+			// 插件来源走 netguard，连不上回环地址的测试服务器；响应头处理与来源无关。
+			proxyAudioCached(w, httptest.NewRequest(http.MethodGet, "/api/stream", nil), upstream.URL+tc.path, "qq", cache, "plugin-evil:1", true)
+			if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), body) {
+				t.Fatalf("proxy status = %d", w.Code)
+			}
+			checkHeaders(t, w.Header(), tc.want)
+
+			hit := httptest.NewRecorder()
+			(&Server{diskAudio: cache}).handleStream(hit, httptest.NewRequest(http.MethodGet, "/api/stream?source=plugin-evil&id=1", nil))
+			if hit.Header().Get("X-Audio-Cache") != "HIT" {
+				t.Fatalf("stream was not captured: %d %v", hit.Code, hit.Header())
+			}
+			checkHeaders(t, hit.Header(), tc.want)
+		})
+	}
+}

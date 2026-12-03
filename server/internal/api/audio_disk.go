@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,6 +41,16 @@ type audioFileMetadata struct {
 	Type    string    `json:"type"`
 	Size    int64     `json:"size"`
 	Created time.Time `json:"created"`
+	// Source is the song source of the cache key, so every entry of a deleted
+	// plugin can be found (the file name is a hash of the key). Entries
+	// written by older builds have none; they predate plugin sources.
+	Source string `json:"source,omitempty"`
+}
+
+// cacheKeySource returns the song source a stream cache key belongs to.
+func cacheKeySource(key string) string {
+	source, _, _ := strings.Cut(key, ":")
+	return source
 }
 
 type audioFileEntry struct {
@@ -106,7 +117,16 @@ func readAudioMetadata(file *os.File) (audioFileMetadata, bool) {
 	if n <= 0 || n > audioHeaderSize-12 || json.Unmarshal(header[12:12+n], &metadata) != nil {
 		return metadata, false
 	}
-	return metadata, !metadata.Created.IsZero() && strings.HasPrefix(metadata.Type, "audio/")
+	// Entries are served with their stored type. One written by an older build
+	// may carry the upstream value verbatim: parameters are dropped, and a value
+	// that is not a single listed audio type ("audio/mpeg, text/html") drops
+	// the entry.
+	mediaType, _, err := mime.ParseMediaType(metadata.Type)
+	if err != nil || !streamAudioTypes[mediaType] {
+		return metadata, false
+	}
+	metadata.Type = mediaType
+	return metadata, !metadata.Created.IsZero()
 }
 
 // serve opens the file while holding the index lock, so an eviction cannot race
@@ -147,6 +167,7 @@ func (c *audioFileCache) serve(w http.ResponseWriter, r *http.Request, key strin
 		}
 		c.mu.Unlock()
 	}()
+	setStreamSecurityHeaders(w.Header())
 	w.Header().Set("Content-Type", entry.Type)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Audio-Cache", "HIT")
@@ -183,15 +204,57 @@ func (c *audioFileCache) invalidate(key string) {
 	hash := audioFileKey(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry := c.entries[hash]; entry != nil {
-		entry.invalid = true
-		c.removeLocked(hash)
-	}
+	c.discardLocked(hash)
 	if writer := c.writing[hash]; writer != nil {
 		writer.invalid.Store(true)
 	}
 	if capture := c.captures[hash]; capture != nil {
 		capture.invalid.Store(true)
+	}
+}
+
+// purgeSource drops every entry of source and stops its unfinished writes and
+// pending captures from being committed. Readers already using a file finish
+// first, then it is removed.
+func (c *audioFileCache) purgeSource(source string) {
+	if c == nil || c.dir == "" || source == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for hash, entry := range c.entries {
+		if entry.Source == source {
+			c.discardLocked(hash)
+		}
+	}
+	for _, writer := range c.writing {
+		if writer.source == source {
+			writer.invalid.Store(true)
+		}
+	}
+	for _, capture := range c.captures {
+		if capture.source == source {
+			capture.invalid.Store(true)
+		}
+	}
+}
+
+// discardLocked invalidates the entry at hash. A file still being read is
+// removed only when its last reader ends, which never happens if the process
+// exits first; its magic is overwritten now (readers start past the header), so
+// the next start drops it as corrupt instead of loading it again.
+func (c *audioFileCache) discardLocked(hash string) {
+	entry := c.entries[hash]
+	if entry == nil {
+		return
+	}
+	entry.invalid = true
+	if c.removeLocked(hash) {
+		return
+	}
+	if file, err := os.OpenFile(filepath.Join(c.dir, hash+".audio"), os.O_WRONLY, 0); err == nil {
+		_, _ = file.WriteAt(make([]byte, 8), 0)
+		_ = file.Close()
 	}
 }
 
@@ -226,6 +289,7 @@ func (c *audioFileCache) trimLocked(extra int64) bool {
 type audioFileWriter struct {
 	cache    *audioFileCache
 	key      string
+	source   string
 	file     *os.File
 	path     string
 	mime     string
@@ -244,6 +308,7 @@ type audioFileWriter struct {
 type audioCapture struct {
 	cache   *audioFileCache
 	key     string
+	source  string
 	address string
 	invalid atomic.Bool
 	valid   func() bool
@@ -260,7 +325,7 @@ func (c *audioFileCache) capture(key, address string) *audioCapture {
 	if c.entries[hash] != nil || c.writing[hash] != nil || c.captures[hash] != nil || len(c.writing)+len(c.captures) >= 2 {
 		return nil
 	}
-	capture := &audioCapture{cache: c, key: hash, address: address}
+	capture := &audioCapture{cache: c, key: hash, source: cacheKeySource(key), address: address}
 	c.captures[hash] = capture
 	return capture
 }
@@ -292,7 +357,7 @@ func (capture *audioCapture) begin(contentType string, expected int64) *audioFil
 	if c.captures[capture.key] != capture || capture.invalid.Load() {
 		return nil
 	}
-	return c.beginLocked(capture.key, contentType, expected, capture)
+	return c.beginLocked(capture.key, capture.source, contentType, expected, capture)
 }
 
 func (c *audioFileCache) begin(key, contentType string, expected int64) *audioFileWriter {
@@ -302,10 +367,10 @@ func (c *audioFileCache) begin(key, contentType string, expected int64) *audioFi
 	hash := audioFileKey(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.beginLocked(hash, contentType, expected, nil)
+	return c.beginLocked(hash, cacheKeySource(key), contentType, expected, nil)
 }
 
-func (c *audioFileCache) beginLocked(hash, contentType string, expected int64, capture *audioCapture) *audioFileWriter {
+func (c *audioFileCache) beginLocked(hash, source, contentType string, expected int64, capture *audioCapture) *audioFileWriter {
 	if expected > c.maxFileBytes || c.entries[hash] != nil || c.writing[hash] != nil {
 		return nil
 	}
@@ -329,7 +394,7 @@ func (c *audioFileCache) beginLocked(hash, contentType string, expected int64, c
 		_ = os.Remove(file.Name())
 		return nil
 	}
-	writer := &audioFileWriter{cache: c, key: hash, file: file, path: file.Name(), mime: contentType, expected: expected, reserved: reserve, capture: capture}
+	writer := &audioFileWriter{cache: c, key: hash, source: source, file: file, path: file.Name(), mime: contentType, expected: expected, reserved: reserve, capture: capture}
 	c.writing[hash] = writer
 	if capture != nil {
 		delete(c.captures, hash)
@@ -375,8 +440,8 @@ func (w *audioFileWriter) finish(complete bool) {
 	if !complete || w.disabled || w.invalid.Load() || (w.capture != nil && !w.capture.authorized()) || w.size == 0 || (w.expected > 0 && w.size != w.expected) || core.DetectAudioExtBySignature(w.prefix) == "" {
 		return
 	}
-	metadata := audioFileMetadata{Type: w.mime, Size: w.size, Created: time.Now()}
-	if !strings.HasPrefix(metadata.Type, "audio/") {
+	metadata := audioFileMetadata{Type: w.mime, Size: w.size, Created: time.Now(), Source: w.source}
+	if !streamAudioTypes[metadata.Type] {
 		metadata.Type = core.AudioMimeByExt(core.DetectAudioExt(w.prefix))
 	}
 	data, err := json.Marshal(metadata)

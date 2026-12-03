@@ -3,6 +3,8 @@ module github.com/LuckyWDGS/KaiShuiMusic/server
 go 1.27.3
 
 require (
+	github.com/dlclark/regexp2/v2 v2.11.0
+	github.com/dop251/goja v0.0.0-20261127213540-516d13cfa287
 	github.com/guohuiyuan/go-music-dl v1.1.3
 	github.com/guohuiyuan/music-lib v1.1.1-0.20261018010056-7cc4467b4e30
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
@@ -15,6 +17,8 @@ require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/glebarez/go-sqlite v1.21.2 // indirect
 	github.com/glebarez/sqlite v1.11.0 // indirect
+	github.com/go-sourcemap/sourcemap v2.1.3+incompatible // indirect
+	github.com/google/pprof v0.0.0-20250317173921-a4b03ec1a45e // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/jchv/go-winloader v0.0.0-20250406163304-c1995be93bd1 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect
@@ -28,7 +32,7 @@ require (
 	golang.org/x/exp v0.0.0-20251023183803-a4bb9ffd2546 // indirect
 	golang.org/x/mod v0.42.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/text v0.39.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	gorm.io/gorm v1.31.1 // indirect
 	modernc.org/libc v1.67.6 // indirect

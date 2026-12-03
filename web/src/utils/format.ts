@@ -1,4 +1,7 @@
-export const SOURCE_NAMES: Record<string, string> = {
+import { reactive } from 'vue'
+
+/** 内置来源的显示名，插件不能覆盖 */
+export const SOURCE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   netease: '网易云',
   qq: 'QQ音乐',
   kugou: '酷狗',
@@ -12,9 +15,31 @@ export const SOURCE_NAMES: Record<string, string> = {
   jamendo: 'Jamendo',
   fivesing: '5sing',
   local: '本地',
+})
+
+const BUILTIN_LABELS = new Set(Object.values(SOURCE_NAMES))
+const MAX_DYNAMIC_NAME = 40
+// 运行时登记的来源名称（音源插件，ID 形如 "plugin-xxx"）；reactive 让已渲染的名称在加载后更新
+const dynamicNames = reactive(new Map<string, string>())
+
+/**
+ * 登记运行时来源（音源插件）的显示名，与已登记的名称合并：插件删除后，历史记录里它的歌曲仍显示原名。
+ * 名称由插件自报，属于不可信输入：内置来源 ID 不会被覆盖，与内置显示名重名时加“（插件）”以免冒充。
+ */
+export function registerSourceNames(entries: readonly { id?: unknown; name?: unknown }[] | null | undefined) {
+  if (!Array.isArray(entries)) return
+  for (const entry of entries) {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+    const name = typeof entry?.name === 'string' ? Array.from(entry.name.trim()).slice(0, MAX_DYNAMIC_NAME).join('') : ''
+    if (!id || !name || Object.hasOwn(SOURCE_NAMES, id)) continue
+    dynamicNames.set(id, BUILTIN_LABELS.has(name) ? `${name}（插件）` : name)
+  }
 }
 
-export const sourceName = (s: string) => SOURCE_NAMES[s] || s
+export function sourceName(s: string): string {
+  if (Object.hasOwn(SOURCE_NAMES, s)) return SOURCE_NAMES[s]
+  return dynamicNames.get(s) || s
+}
 
 export function formatTime(sec: number) {
   if (!isFinite(sec) || sec < 0) sec = 0

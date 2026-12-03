@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -25,6 +26,7 @@ import (
 // handleStream 代理音频流供 <audio> 播放，支持 Range 拖动。
 // 逻辑移植自 go-music-dl 的 /download?stream=1。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	setStreamSecurityHeaders(w.Header())
 	q := r.URL.Query()
 	duration, err := strconv.Atoi(q.Get("duration"))
 	if q.Get("duration") != "" && (err != nil || duration < 0 || duration > 24*60*60) {
@@ -88,7 +90,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 使用刚验证的同一个地址，不能再取一次 URL 而播放未经验证的替代流。
-	proxyAudioCaptured(w, r, song.URL, song.Source, capture)
+	proxyAudioCaptured(w, r, s.music, song.URL, song.Source, capture)
 }
 
 // Reserve the bounded disk capture before acquiring its proof lease. Explicit
@@ -126,10 +128,11 @@ func (s *Server) serveDecryptedAudioCaptured(w http.ResponseWriter, r *http.Requ
 	}
 	contentType := core.AudioMimeByExt(core.DetectAudioExt(data))
 	if core.DetectAudioExtBySignature(data) == "" {
-		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "audio/") {
+		if detected := http.DetectContentType(data); streamAudioTypes[detected] {
 			contentType = detected
 		}
 	}
+	setStreamSecurityHeaders(w.Header())
 	w.Header().Set("Content-Type", contentType)
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 	_ = http.NewResponseController(w).Flush()
@@ -145,7 +148,8 @@ func (s *Server) serveDecryptedAudioCaptured(w http.ResponseWriter, r *http.Requ
 // while the signed URLs and returned recordings are independent.
 func streamCacheKey(song model.Song) string {
 	key := song.Source + ":" + song.ID
-	if provider := strings.TrimSpace(song.Extra["playback_provider"]); provider != "" {
+	// 插件歌曲的 Extra 来自客户端，补充接口标记对它没有意义，不参与缓存键。
+	if provider := strings.TrimSpace(song.Extra["playback_provider"]); provider != "" && !music.IsPluginSource(song.Source) {
 		key += ":via:" + provider
 		if provider == "gdstudio" {
 			id := song.Extra["gdstudio_url_id"]
@@ -189,18 +193,20 @@ func proxyAudioWithProof(w http.ResponseWriter, r *http.Request, downloadURL, so
 			return true
 		}
 	}
-	proxyAudioCaptured(w, r, downloadURL, source, capture)
+	proxyAudioCaptured(w, r, nil, downloadURL, source, capture)
 }
 
-func proxyAudioCaptured(w http.ResponseWriter, r *http.Request, downloadURL, source string, capture *audioCapture) {
-	req, err := core.BuildSourceRequest(http.MethodGet, downloadURL, source, r.Header.Get("Range"))
+// svc 提供按来源构造的上游请求与客户端：插件来源只带插件记录的请求头，并走
+// netguard 客户端；svc 为 nil 时内置来源行为不变，插件来源不带记录的请求头。
+func proxyAudioCaptured(w http.ResponseWriter, r *http.Request, svc *music.Service, downloadURL, source string, capture *audioCapture) {
+	req, err := svc.NewSourceRequest(http.MethodGet, downloadURL, source, r.Header.Get("Range"))
 	if err != nil {
 		http.Error(w, "upstream request error", http.StatusBadGateway)
 		return
 	}
 	req = req.WithContext(r.Context())
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := audioHTTPClient.Do(req)
+	resp, err := svc.SourceClient(source, true).Do(req)
 	if err != nil {
 		http.Error(w, "upstream stream error", http.StatusBadGateway)
 		return
@@ -211,32 +217,14 @@ func proxyAudioCaptured(w http.ResponseWriter, r *http.Request, downloadURL, sou
 		http.Error(w, "audio source unavailable", http.StatusBadGateway)
 		return
 	}
-	for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 		if value := resp.Header.Get(key); value != "" {
 			w.Header().Set(key, value)
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Split(ct, ";")[0] == "video/mp4" {
-		w.Header().Set("Content-Type", "audio/mp4")
-	} else if !strings.HasPrefix(ct, "audio/") {
-		// 部分 QQ CDN 把真实音频标成 form-urlencoded；未知 MIME 也应按
-		// 已知媒体类型或文件扩展名正规化，不能直接交给浏览器解码。
-		ext := core.DetectAudioExtByContentType(ct)
-		if ext == "" {
-			if u, err := url.Parse(downloadURL); err == nil {
-				ext = strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
-			}
-		}
-		if ext == "" {
-			ext = "mp3"
-		}
-		if ext == "mp4" {
-			ext = "m4a"
-		}
-		w.Header().Set("Content-Type", core.AudioMimeByExt(ext))
-	}
+	setStreamSecurityHeaders(w.Header())
+	w.Header().Set("Content-Type", streamContentType(resp.Header.Get("Content-Type"), downloadURL))
 	w.WriteHeader(resp.StatusCode)
 	// 立即返回响应头和首批字节，小片段无需等默认响应缓冲区填满。
 	_ = http.NewResponseController(w).Flush()
@@ -257,6 +245,60 @@ func proxyAudioCaptured(w http.ResponseWriter, r *http.Request, downloadURL, sou
 	}
 	_, copyErr := io.CopyBuffer(destination, resp.Body, make([]byte, 32*1024))
 	writer.finish(copyErr == nil && r.Context().Err() == nil)
+}
+
+// streamAudioTypes are the media types /api/stream (and the disk cache) send
+// as they are. The upstream may be chosen by a plugin and the response comes
+// from the app's own origin, so the upstream header is never copied: with
+// "audio/mpeg, text/html" Chromium uses the last value and renders HTML, and a
+// "+xml" subtype is parsed as XML; a navigation to the stream URL would then
+// run script that can call the loopback-only endpoints.
+var streamAudioTypes = map[string]bool{
+	"audio/mpeg": true, "audio/mp3": true, "audio/mp4": true, "audio/x-m4a": true,
+	"audio/aac": true, "audio/aacp": true, "audio/x-aac": true,
+	"audio/flac": true, "audio/x-flac": true, "audio/ogg": true, "audio/opus": true,
+	"audio/wav": true, "audio/wave": true, "audio/x-wav": true, "audio/webm": true,
+	"audio/x-ms-wma": true,
+}
+
+// streamContentType returns the single Content-Type sent for an upstream
+// Content-Type and the address it came from: a listed audio type as its bare
+// media type, otherwise the type for the known media type or file extension.
+func streamContentType(upstream, downloadURL string) string {
+	mediaType, _, err := mime.ParseMediaType(upstream)
+	if err == nil {
+		if mediaType == "video/mp4" {
+			return "audio/mp4"
+		}
+		if streamAudioTypes[mediaType] {
+			return mediaType
+		}
+	}
+	// 部分 QQ CDN 把真实音频标成 form-urlencoded；未知或无法解析的 MIME 也应按
+	// 已知媒体类型或文件扩展名正规化，不能直接交给浏览器。
+	ext := ""
+	if err == nil {
+		ext = core.DetectAudioExtByContentType(mediaType)
+	}
+	if ext == "" {
+		if u, err := url.Parse(downloadURL); err == nil {
+			ext = strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
+		}
+	}
+	if ext == "" {
+		ext = "mp3"
+	}
+	if ext == "mp4" {
+		ext = "m4a"
+	}
+	return core.AudioMimeByExt(ext)
+}
+
+// setStreamSecurityHeaders keeps an audio response from being sniffed or run
+// as a document when the stream URL is opened directly.
+func setStreamSecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 }
 
 type audioWriteFunc func([]byte) (int, error)
@@ -336,10 +378,18 @@ func newAudioCache(max int) *audioCache {
 // 删除完整曲目及其各 URL 的旧解密结果，也中止在途下载。加载器完成时仍需
 // 比较 call 身份，因此不响应取消的旧请求也不能重新写回或覆盖恢复后的音频。
 func (c *audioCache) invalidate(key string) {
+	c.invalidateMatching(func(candidate string) bool { return candidate == key || strings.HasPrefix(candidate, key+":url:") })
+}
+
+// invalidateSource drops, like invalidate, every song of source.
+func (c *audioCache) invalidateSource(source string) {
+	c.invalidateMatching(func(candidate string) bool { return cacheKeySource(candidate) == source })
+}
+
+func (c *audioCache) invalidateMatching(matches func(string) bool) {
 	if c == nil {
 		return
 	}
-	matches := func(candidate string) bool { return candidate == key || strings.HasPrefix(candidate, key+":url:") }
 	var cancel []context.CancelFunc
 	c.mu.Lock()
 	for cached, data := range c.items {

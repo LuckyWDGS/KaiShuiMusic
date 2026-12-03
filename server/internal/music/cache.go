@@ -132,6 +132,44 @@ func (c *ttlCache) setLocked(key string, value any, ttl time.Duration) {
 func (c *ttlCache) Delete(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.deleteLocked(key)
+}
+
+// DeleteMatching deletes, as Delete does, every key for which match reports
+// true. value is the cached value, or nil for a key that is only being loaded
+// or only has proof leases or writes.
+func (c *ttlCache) DeleteMatching(match func(key string, value any) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keys := map[string]bool{}
+	for key, item := range c.items {
+		keys[key] = match(key, item.value)
+	}
+	consider := func(key string) {
+		if _, seen := keys[key]; !seen {
+			keys[key] = match(key, nil)
+		}
+	}
+	for key := range c.calls {
+		consider(key)
+	}
+	for key := range c.playbackCalls {
+		consider(key)
+	}
+	for key := range c.proofLeases {
+		consider(key)
+	}
+	for key := range c.proofWrites {
+		consider(key)
+	}
+	for key, matched := range keys {
+		if matched {
+			c.deleteLocked(key)
+		}
+	}
+}
+
+func (c *ttlCache) deleteLocked(key string) {
 	// Explicit invalidation revokes responses already using this proof. Natural
 	// TTL/capacity eviction deliberately leaves their short-lived leases alone.
 	for lease := range c.proofLeases[key] {

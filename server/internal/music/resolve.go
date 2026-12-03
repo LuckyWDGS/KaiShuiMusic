@@ -3,7 +3,6 @@ package music
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,13 +11,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/audioprobe"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/match"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/provider"
 	"github.com/guohuiyuan/go-music-dl/core"
 	"github.com/guohuiyuan/music-lib/model"
 	"github.com/guohuiyuan/music-lib/soda"
@@ -95,6 +97,11 @@ type playbackResolver struct {
 	catalog      func(context.Context, string) ([]model.Song, error)
 	catalogHedge time.Duration
 	hints        *playbackHints
+	// 插件来源：注册表（nil 表示不启用插件）、SSRF 安全的探测/代理客户端，
+	// 以及插件随地址返回的请求头。
+	providers     atomic.Pointer[provider.Registry]
+	pluginNet     *pluginNet
+	streamHeaders *streamHeaderStore
 }
 
 func newPlaybackResolver() *playbackResolver {
@@ -105,18 +112,26 @@ func newPlaybackResolver() *playbackResolver {
 			return core.NewSodaClient(core.CM.Get("soda")).GetDownloadInfo(song)
 		},
 		client: &http.Client{Timeout: 2 * time.Second, Transport: PlaybackTransport}, budget: resolveTimeout, hedge: fallbackDelay,
-		supplemental: newGDStudio(),
-		catalog:      newNeteaseCatalog().search,
-		catalogHedge: fallbackDelay,
-		hints:        newPlaybackHints(""),
+		supplemental:  newGDStudio(),
+		catalog:       newNeteaseCatalog().search,
+		catalogHedge:  fallbackDelay,
+		hints:         newPlaybackHints(""),
+		pluginNet:     newPluginNet(),
+		streamHeaders: newStreamHeaderStore(),
 	}
 }
 
 func trackKey(song model.Song) string { return song.Source + ":" + song.ID }
 
+// 补充接口标记只对内置来源有意义；插件歌曲的 Extra 来自客户端，不能借它改变
+// 缓存键或取流路径。
+func viaGDStudio(song model.Song) bool {
+	return song.Extra["playback_provider"] == "gdstudio" && !IsPluginSource(song.Source)
+}
+
 func playbackCandidateKey(song model.Song) string {
 	key := trackKey(song)
-	if song.Extra["playback_provider"] == "gdstudio" {
+	if viaGDStudio(song) {
 		key += ":via:gdstudio"
 		// 目录 ID 与接口取流 ID 不一定相同，失败缓存和全曲证明不能串线。
 		if urlID := song.Extra["gdstudio_url_id"]; urlID != "" && urlID != song.ID {
@@ -131,7 +146,7 @@ func playbackURLKey(song model.Song) string { return "url:" + playbackCandidateK
 // 同一首取流请求可能使用不同的目录 ID；本轮去重按接口实际收到的 ID 判断。
 // 地址缓存和全曲证明仍保留目录身份，不能跨歌曲继承验证结果。
 func playbackRequestKey(song model.Song) string {
-	if song.Extra["playback_provider"] == "gdstudio" {
+	if viaGDStudio(song) {
 		id := song.Extra["gdstudio_url_id"]
 		if id == "" {
 			id = song.ID
@@ -419,6 +434,10 @@ func (p *playbackResolver) playURL(ctx context.Context, song model.Song) (model.
 		return resolveTTL
 	}, func(work context.Context) (urlResult, error) {
 		candidate := copySong(song)
+		if IsPluginSource(candidate.Source) {
+			candidate.URL = ""
+			return p.pluginPlayURL(work, candidate), nil
+		}
 		if validPlaybackURL(candidate.URL) && !isPreviewURL(candidate, candidate.URL) {
 			// 搜索/上一轮解析已带的地址先复用。过期签名或试听不能阻止本次
 			// SDK 刷新同一首歌；验证结果稍后由 checkPlayable 直接命中缓存。
@@ -554,7 +573,9 @@ func (p *playbackResolver) checkPlayable(ctx context.Context, song model.Song) p
 		return unavailable(err)
 	}
 	// SDK 取流可能把元数据改成试听时长，不能用它覆盖调用前的整曲期望。
-	if song.Duration > 0 {
+	// 插件来源的取流结果不带时长，缓存里的时长是上一个调用方的期望（如换源时
+	// 借用的原曲时长）；目录时长未知（0）时也以本次调用为准，按未知时长规则验证。
+	if song.Duration > 0 || IsPluginSource(song.Source) {
 		candidate.Duration = song.Duration
 	}
 	if isPreviewURL(candidate, address) {
@@ -567,8 +588,13 @@ func (p *playbackResolver) checkPlayable(ctx context.Context, song model.Song) p
 	if err != nil {
 		return unavailable(err)
 	}
-	if !fullDurationMatches(candidate.Duration, probe.duration, false) {
+	if !acceptFullDuration(candidate, probe.duration) {
 		return playableResult{}
+	}
+	if candidate.Duration <= 0 {
+		// 目录未给时长（仅插件来源会走到这里）：以实测整曲时长作为之后播放
+		// 验证和缓存提交的期望值。
+		candidate.Duration = roundedDuration(probe.duration)
 	}
 	if !p.recordFull(ctx, ticket, candidate, address, playbackURLKey(candidate), "probe:"+candidate.Source+":"+address) {
 		return unavailable(context.Canceled)
@@ -614,7 +640,7 @@ func (s *Service) VerifyPlaybackContext(ctx context.Context, song model.Song) (m
 
 // CompleteAudio checks decrypted bytes against the trusted expected duration.
 func CompleteAudio(song model.Song, data []byte) bool {
-	return fullDurationMatches(song.Duration, audioDuration(data, int64(len(data)), 0), false)
+	return fullDurationMatches(song.Duration, audioprobe.Duration(data, int64(len(data)), 0), false)
 }
 
 // 只读取服务端建立的证明，不信任调用者传入的 Extra 标记。
@@ -651,13 +677,7 @@ func (p *playbackResolver) recordFull(ctx context.Context, ticket *proofWrite, s
 }
 
 func fullDurationMatches(expected int, actual float64, authoritative bool) bool {
-	if actual <= 0 || math.IsInf(actual, 0) || math.IsNaN(actual) {
-		return false
-	}
-	if expected <= 0 {
-		return authoritative
-	}
-	return math.Abs(float64(expected)-actual) <= float64(max(5, min(12, expected/25)))
+	return match.DurationMatches(expected, actual, authoritative)
 }
 
 type audioProbe struct{ duration float64 }
@@ -683,13 +703,13 @@ func (p *playbackResolver) probe(ctx context.Context, source, address string) (a
 				return audioProbe{}, errors.New("音源返回的不是可播放音频")
 			}
 		}
-		duration := audioDuration(data, total, 0)
+		duration := audioprobe.Duration(data, total, 0)
 		if duration == 0 && len(data) >= 10 && string(data[:3]) == "ID3" {
-			offset := id3Size(data)
+			offset := audioprobe.ID3Size(data)
 			if offset >= int64(len(data)) && offset < total && offset < 4<<20 {
 				chunk, _, _, err := p.probeRange(work, source, address, fmt.Sprintf("bytes=%d-%d", offset, offset+16383), 16384)
 				if err == nil {
-					duration = mp3Duration(chunk, total, offset)
+					duration = audioprobe.MP3Duration(chunk, total, offset)
 				}
 			}
 		}
@@ -699,9 +719,9 @@ func (p *playbackResolver) probe(ctx context.Context, source, address string) (a
 			tail, _, _, err := p.probeRange(work, source, address, "bytes=-65536", 65536)
 			if err == nil {
 				if isMP4 {
-					duration = mp4Duration(tail)
+					duration = audioprobe.MP4Duration(tail)
 				} else {
-					duration = oggDuration(data, tail)
+					duration = audioprobe.OggDuration(data, tail)
 				}
 			}
 		}
@@ -710,12 +730,12 @@ func (p *playbackResolver) probe(ctx context.Context, source, address string) (a
 }
 
 func (p *playbackResolver) probeRange(ctx context.Context, source, address, byteRange string, limit int64) ([]byte, int64, string, error) {
-	req, err := core.BuildSourceRequest(http.MethodGet, address, source, byteRange)
+	req, err := p.newSourceRequest(http.MethodGet, address, source, byteRange)
 	if err != nil {
 		return nil, 0, "", err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := p.client.Do(req.WithContext(ctx))
+	resp, err := p.sourceClient(source, false).Do(req.WithContext(ctx))
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -735,199 +755,6 @@ func (p *playbackResolver) probeRange(ctx context.Context, source, address, byte
 		return nil, 0, "", errors.New("音频内容为空或读取失败")
 	}
 	return data, total, strings.ToLower(resp.Header.Get("Content-Type")), nil
-}
-
-func audioDuration(data []byte, total, offset int64) float64 {
-	if bytes.HasPrefix(data, []byte("fLaC")) && len(data) >= 42 && data[4]&0x7f == 0 && binary.BigEndian.Uint32(data[4:8])&0xffffff == 34 {
-		packed := binary.BigEndian.Uint64(data[18:26])
-		if rate := packed >> 44; rate > 0 {
-			return float64(packed&0xfffffffff) / float64(rate)
-		}
-	}
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
-		if total > 0 && int64(binary.LittleEndian.Uint32(data[4:8]))+8 > total {
-			return 0
-		}
-		var rate uint32
-		for pos := 12; pos+8 <= len(data); {
-			size := int64(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
-			if string(data[pos:pos+4]) == "fmt " && pos+20 <= len(data) && size >= 16 {
-				rate = binary.LittleEndian.Uint32(data[pos+16 : pos+20])
-			}
-			if string(data[pos:pos+4]) == "data" && rate > 0 {
-				return float64(size) / float64(rate)
-			}
-			if size > int64(len(data)-pos-8) {
-				break
-			}
-			pos += 8 + int(size) + int(size%2)
-		}
-	}
-	if len(data) >= 8 && string(data[4:8]) == "ftyp" {
-		return mp4Duration(data)
-	}
-	return mp3Duration(data, total, offset)
-}
-
-func id3Size(data []byte) int64 {
-	if len(data) < 10 || string(data[:3]) != "ID3" {
-		return 0
-	}
-	var size int64
-	for _, value := range data[6:10] {
-		if value&0x80 != 0 {
-			return 0
-		}
-		size = size<<7 | int64(value)
-	}
-	size += 10
-	if data[3] == 4 && data[5]&0x10 != 0 {
-		size += 10
-	}
-	return size
-}
-
-type mp3Frame struct {
-	rate, samples, bitrate, size, side, crc int
-}
-
-func readMP3Frame(data []byte) (mp3Frame, bool) {
-	if len(data) < 4 || data[0] != 0xff || data[1]&0xe0 != 0xe0 || data[1]&6 != 2 {
-		return mp3Frame{}, false
-	}
-	version, index, sampleIndex := data[1]>>3&3, data[2]>>4, data[2]>>2&3
-	if version == 1 || index == 0 || index == 15 || sampleIndex == 3 {
-		return mp3Frame{}, false
-	}
-	f := mp3Frame{rate: []int{44100, 48000, 32000}[sampleIndex], samples: 1152, side: 32}
-	if data[1]&1 == 0 {
-		f.crc = 2
-	}
-	mono := data[3]>>6 == 3
-	if version == 3 {
-		f.bitrate = []int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}[index]
-		if mono {
-			f.side = 17
-		}
-	} else {
-		f.rate /= 2
-		if version == 0 {
-			f.rate /= 2
-		}
-		f.samples, f.side = 576, 17
-		f.bitrate = []int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}[index]
-		if mono {
-			f.side = 9
-		}
-	}
-	f.size = f.samples*f.bitrate*1000/(8*f.rate) + int(data[2]>>1&1)
-	return f, true
-}
-
-func mp3Duration(data []byte, total, offset int64) float64 {
-	start := int(id3Size(data))
-	for pos := start; pos+4 <= len(data); pos++ {
-		frame, ok := readMP3Frame(data[pos:])
-		if !ok || pos+frame.size+4 > len(data) {
-			continue
-		}
-		next, ok := readMP3Frame(data[pos+frame.size:])
-		if !ok || next.rate != frame.rate || next.samples != frame.samples {
-			continue
-		}
-		available := total - offset - int64(pos)
-		xing := pos + 4 + frame.crc + frame.side
-		if xing+12 <= len(data) && (string(data[xing:xing+4]) == "Xing" || string(data[xing:xing+4]) == "Info") {
-			flags := binary.BigEndian.Uint32(data[xing+4 : xing+8])
-			if flags&1 != 0 {
-				frames := binary.BigEndian.Uint32(data[xing+8 : xing+12])
-				if flags&2 != 0 && xing+16 <= len(data) && total > 0 && int64(binary.BigEndian.Uint32(data[xing+12:xing+16])) > available+1024 {
-					return 0
-				}
-				return float64(frames) * float64(frame.samples) / float64(frame.rate)
-			}
-		}
-		vbri := pos + 36
-		if vbri+18 <= len(data) && string(data[vbri:vbri+4]) == "VBRI" {
-			if total > 0 && int64(binary.BigEndian.Uint32(data[vbri+10:vbri+14])) > available+1024 {
-				return 0
-			}
-			return float64(binary.BigEndian.Uint32(data[vbri+14:vbri+18])) * float64(frame.samples) / float64(frame.rate)
-		}
-		// 无 VBR 头时，至少检查连续八帧确为相同码率，再用实际文件长度估算。
-		count, current := 0, pos
-		for current+4 <= len(data) && count < 24 {
-			part, valid := readMP3Frame(data[current:])
-			if !valid || part.bitrate != frame.bitrate || part.rate != frame.rate || current+part.size > len(data) {
-				break
-			}
-			count++
-			current += part.size
-		}
-		if count >= 8 && available > 0 {
-			return float64(available) * 8 / float64(frame.bitrate*1000)
-		}
-		return 0
-	}
-	return 0
-}
-
-func mp4Duration(data []byte) float64 {
-	for start := 0; start+28 <= len(data); {
-		index := bytes.Index(data[start:], []byte("mvhd"))
-		if index < 0 {
-			break
-		}
-		index += start
-		start = index + 4
-		if index < 4 || index+24 > len(data) {
-			continue
-		}
-		size := binary.BigEndian.Uint32(data[index-4 : index])
-		version := data[index+4]
-		if size < 108 || version > 1 || !bytes.Equal(data[index+5:index+8], []byte{0, 0, 0}) {
-			continue
-		}
-		var scale uint32
-		var duration uint64
-		if version == 0 {
-			scale = binary.BigEndian.Uint32(data[index+16 : index+20])
-			duration = uint64(binary.BigEndian.Uint32(data[index+20 : index+24]))
-		} else if size >= 120 && index+36 <= len(data) {
-			scale = binary.BigEndian.Uint32(data[index+24 : index+28])
-			duration = binary.BigEndian.Uint64(data[index+28 : index+36])
-		}
-		if scale > 0 && duration > 0 {
-			return float64(duration) / float64(scale)
-		}
-	}
-	return 0
-}
-
-func oggDuration(head, tail []byte) float64 {
-	if len(head) < 27 {
-		return 0
-	}
-	var rate, skip uint32
-	if pos := bytes.Index(head, []byte("OpusHead")); pos >= 0 && pos+12 <= len(head) {
-		rate, skip = 48000, uint32(binary.LittleEndian.Uint16(head[pos+10:pos+12]))
-	} else if pos := bytes.Index(head, []byte("\x01vorbis")); pos >= 0 && pos+16 <= len(head) {
-		rate = binary.LittleEndian.Uint32(head[pos+12 : pos+16])
-	}
-	if rate == 0 {
-		return 0
-	}
-	serial := binary.LittleEndian.Uint32(head[14:18])
-	for pos := len(tail) - 27; pos >= 0; pos-- {
-		if string(tail[pos:pos+4]) != "OggS" || tail[pos+4] != 0 || tail[pos+5]&4 == 0 || binary.LittleEndian.Uint32(tail[pos+14:pos+18]) != serial {
-			continue
-		}
-		granule := binary.LittleEndian.Uint64(tail[pos+6 : pos+14])
-		if granule > uint64(skip) && granule < 1<<63 {
-			return float64(granule-uint64(skip)) / float64(rate)
-		}
-	}
-	return 0
 }
 
 func isPreviewURL(song model.Song, address string) bool {
@@ -976,7 +803,9 @@ func (p *playbackResolver) findSwitchSong(ctx context.Context, orig model.Song, 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan playbackSearchResult, len(switchSources)+1)
+	// 已启用且同时能搜索和取流的插件也作为跨平台候选。
+	plugins := pluginIDs(p.registry().SearchStreamers())
+	results := make(chan playbackSearchResult, len(switchSources)+len(plugins)+1)
 	count := 0
 	for _, src := range switchSources {
 		if src == orig.Source || p.search(src) == nil {
@@ -985,6 +814,16 @@ func (p *playbackResolver) findSwitchSong(ctx context.Context, orig model.Song, 
 		count++
 		go func() {
 			song, err := p.matchSource(ctx, src, orig, excluded)
+			results <- playbackSearchResult{song, err}
+		}()
+	}
+	for _, src := range plugins {
+		if src == orig.Source {
+			continue
+		}
+		count++
+		go func() {
+			song, err := p.matchPlugin(ctx, src, orig, excluded)
 			results <- playbackSearchResult{song, err}
 		}()
 	}
@@ -1015,6 +854,25 @@ func (p *playbackResolver) findSwitchSong(ctx context.Context, orig model.Song, 
 func (p *playbackResolver) matchSource(ctx context.Context, src string, orig model.Song, excluded map[string]bool) (*model.Song, error) {
 	return p.matchSearch(ctx, src, orig, excluded, nil, "match-search:"+src+":", func(work context.Context, query string) ([]model.Song, error) {
 		return upstreamCall(work, p, src, searchDeadline, func() ([]model.Song, error) { return p.search(src)(query) })
+	})
+}
+
+func (p *playbackResolver) matchPlugin(ctx context.Context, src string, orig model.Song, excluded map[string]bool) (*model.Song, error) {
+	return p.matchSearch(ctx, src, orig, excluded, nil, "match-search:"+src+":", func(work context.Context, query string) ([]model.Song, error) {
+		searcher, ok := p.registry().Searcher(src)
+		if !ok {
+			return nil, nil
+		}
+		work, cancel := context.WithTimeout(work, searchDeadline)
+		defer cancel()
+		return upstreamCall(work, p, src, searchDeadline, func() ([]model.Song, error) {
+			res, err := searcher.Search(work, query, 1, provider.SearchMusic)
+			if err != nil {
+				logPluginError(src, "换源搜索", err)
+				return nil, err
+			}
+			return songsFromTracks(src, res.Tracks), nil
+		})
 	})
 }
 
@@ -1053,7 +911,7 @@ func (p *playbackResolver) matchSearch(ctx context.Context, src string, orig mod
 				if claim != nil && !claim(requestKey) {
 					continue
 				}
-				if candidate.song.Duration <= 0 && candidate.song.Extra["playback_provider"] == "gdstudio" {
+				if candidate.song.Duration <= 0 && (viaGDStudio(candidate.song) || IsPluginSource(candidate.song.Source)) {
 					// 目录未给时长时，以原曲为期望值；随后必须读取真实音频
 					// 容器并核对，不能把补填的元数据当完整性证明。
 					candidate.song.Duration = orig.Duration
@@ -1115,50 +973,21 @@ func (p *playbackResolver) firstPlayable(ctx context.Context, candidates []switc
 	return nil, errors.Join(failures...)
 }
 
-var titleAnnotation = regexp.MustCompile(`\([^)]*\)|（[^）]*）|\[[^\]]*\]|【[^】]*】`)
-var artistSeparator = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?|featuring|and)\s+|[/、,，;&＆|+]`)
-var versionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\blive\b|现场|演唱会`),
-	regexp.MustCompile(`(?i)\binstrumental\b|\bkaraoke\b|伴奏|纯音乐`),
-	regexp.MustCompile(`(?i)\bcover\b|翻唱`),
-	regexp.MustCompile(`(?i)\bremix\b|\bdj\b|混音`),
-	regexp.MustCompile(`(?i)\bacoustic\b|不插电`),
-	regexp.MustCompile(`(?i)\bsped[ -]?up\b|\bslowed\b|\b\d(?:\.\d+)?x\b|加速|慢速|降调|升调|变速|倍速`),
-	regexp.MustCompile(`(?i)\bdemo\b|小样`),
-	regexp.MustCompile(`(?i)\bexcerpt\b|\bclip\b|片段|剪辑`),
-}
-
+// searchCandidates keeps the first 20 results that match.Compare accepts as
+// the same recording, best title score first, then closest duration.
 func searchCandidates(songs []model.Song, src string, orig model.Song) []switchCandidate {
 	var out []switchCandidate
-	name := core.NormalizeText(titleAnnotation.ReplaceAllString(orig.Name, ""))
+	want := matchTrack(orig)
 	for _, candidate := range songs[:min(len(songs), 20)] {
 		if candidate.ID == "" {
 			continue
 		}
-		versionMatch := true
-		for _, pattern := range versionPatterns {
-			if pattern.MatchString(orig.Name) != pattern.MatchString(candidate.Name) {
-				versionMatch = false
-				break
-			}
-		}
-		if !versionMatch || !artistsMatch(orig.Artist, candidate.Artist) {
+		result, ok := match.Compare(want, matchTrack(candidate))
+		if !ok {
 			continue
-		}
-		candidateName := core.NormalizeText(titleAnnotation.ReplaceAllString(candidate.Name, ""))
-		score := core.SimilarityScore(name, candidateName)
-		if score < 0.9 {
-			continue
-		}
-		diff := 0
-		if orig.Duration > 0 && candidate.Duration > 0 {
-			diff = core.IntAbs(orig.Duration - candidate.Duration)
-			if diff > max(5, min(12, orig.Duration/25)) {
-				continue
-			}
 		}
 		candidate.Source = src
-		out = append(out, switchCandidate{song: candidate, score: score, durDiff: diff})
+		out = append(out, switchCandidate{song: candidate, score: result.Score, durDiff: result.DurationDiff})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].score != out[j].score {
@@ -1169,33 +998,8 @@ func searchCandidates(songs []model.Song, src string, orig model.Song) []switchC
 	return out
 }
 
-func artistsMatch(original, candidate string) bool {
-	if strings.TrimSpace(original) == "" {
-		return true
-	}
-	a, b := canonicalArtist(original), canonicalArtist(candidate)
-	if a == b {
-		return true
-	}
-	// 合作歌手在不同平台的分隔符、排列和 feat. 标法不一致。
-	for _, left := range artistSeparator.Split(original, -1) {
-		for _, right := range artistSeparator.Split(candidate, -1) {
-			if n := canonicalArtist(left); n != "" && n == canonicalArtist(right) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func canonicalArtist(artist string) string {
-	name := core.NormalizeText(artist)
-	// 官方目录交叉核对的精确艺名；不泛化剥除英文前缀，以免接纳不同歌手。
-	// 证据与核对作品见 docs/playback.md。
-	if name == "zealot周星星" {
-		return "周星星"
-	}
-	return name
+func matchTrack(song model.Song) match.Track {
+	return match.Track{Title: song.Name, Artist: song.Artist, Duration: song.Duration}
 }
 
 func withCover(song, orig model.Song) *model.Song {

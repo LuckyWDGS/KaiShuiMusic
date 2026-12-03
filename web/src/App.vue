@@ -12,6 +12,8 @@ import { platform } from '@/platform'
 import { usePlayer } from '@/stores/player'
 import { useLibrary } from '@/stores/library'
 import { toastState } from '@/stores/toast'
+import { api } from '@/api'
+import { registerSourceNames } from '@/utils/format'
 
 const player = usePlayer()
 const lib = useLibrary()
@@ -32,6 +34,8 @@ watch(() => player.current?.cover, () => updateThemeFromCover(player.current?.co
 
 onMounted(() => {
   lib.load().then(initMiniSync)
+  // 插件来源的显示名只影响展示，读取失败时继续显示来源 ID
+  api.sources().then((s) => registerSourceNames(s?.plugins)).catch(() => {})
   initAppShell(router)
   window.addEventListener('keydown', onKey)
 })

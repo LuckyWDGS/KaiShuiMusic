@@ -4,8 +4,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/library"
 	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/music"
+	"github.com/LuckyWDGS/KaiShuiMusic/server/internal/plugin"
 	"github.com/guohuiyuan/go-music-dl/core"
 	"github.com/guohuiyuan/music-lib/model"
 )
@@ -35,11 +38,15 @@ type Server struct {
 	dataDir   string
 	audio     *audioCache
 	diskAudio *audioFileCache
+	covers    *coverFetcher
+	plugins   *plugin.Manager // 为 nil 时插件接口返回空列表，安装等操作不可用
 }
 
-func New(svc *music.Service, lib *library.Store, static fs.FS, dataDir string) *Server {
+// New 组装接口服务。plugins 可以为 nil。
+func New(svc *music.Service, lib *library.Store, static fs.FS, dataDir string, plugins *plugin.Manager) *Server {
 	return &Server{music: svc, lib: lib, static: static, dataDir: dataDir, audio: newAudioCache(6),
-		diskAudio: newAudioFileCache(filepath.Join(dataDir, "data", "cache", "audio-v2"))}
+		diskAudio: newAudioFileCache(filepath.Join(dataDir, "data", "cache", "audio-v2")),
+		covers:    newCoverFetcher(), plugins: plugins}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -86,6 +93,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
 
+	// 插件（安装、删除、启停只接受本机请求）
+	mux.HandleFunc("GET /api/plugins", s.handleListPlugins)
+	mux.HandleFunc("POST /api/plugins", s.handleInstallPlugin)
+	mux.HandleFunc("DELETE /api/plugins/{id}", s.handleRemovePlugin)
+	mux.HandleFunc("POST /api/plugins/{id}/enabled", s.handleSetPluginEnabled)
+
 	mux.Handle("/", s.spaHandler())
 	return withCORS(mux)
 }
@@ -104,8 +117,14 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 		}
 		return out
 	}
+	// 已启用且可搜索的插件参与歌曲搜索，排在内置平台之后（与默认搜索顺序一致）。
+	plugins := []src{}
+	for _, info := range s.music.PluginSearchSources() {
+		plugins = append(plugins, src{info.ID, info.Name})
+	}
 	writeJSON(w, map[string]any{
-		"song":     list(music.DefaultSongSources),
+		"song":     append(list(music.DefaultSongSources), plugins...),
+		"plugins":  plugins,
 		"playlist": list(music.DefaultPlaylistSources),
 		"album":    list(music.DefaultAlbumSources),
 		"toplist":  list(music.TopListSources),
@@ -277,15 +296,21 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	data, contentType, err := core.FetchBytesWithMime(u, r.URL.Query().Get("source"))
-	if err != nil || len(data) == 0 {
+	data, contentType, err := s.covers.fetch(r.Context(), u, r.URL.Query().Get("source"))
+	if errors.Is(err, errCoverBlocked) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	if contentType == "" {
-		contentType = "image/jpeg"
-	}
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// 封面以应用自己的源返回，地址又来自查询串：即使上游伪装成图片，被直接打开
+	// 时也不能执行脚本或加载其它资源。
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("Content-Disposition", `inline; filename="cover"`)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(data)
 }
@@ -387,6 +412,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if res, err := s.music.Resolve(song); err == nil {
 		song = res.Song
 	}
+	if music.IsPluginSource(song.Source) {
+		writeError(w, http.StatusBadRequest, "插件来源暂不支持下载")
+		return
+	}
 	settings := core.GetWebSettings()
 	dedup, _ := core.LoadDownloadDedupSet()
 	result, err := core.DownloadWithDedupCheckWithTemplate(&song, s.downloadDir(), true, true, settings.DownloadFilenameTemplate, dedup)
@@ -433,6 +462,13 @@ func (s *Server) handleLocalFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOpenFolder(w http.ResponseWriter, r *http.Request) {
+	if !localOnly(r) {
+		writeError(w, http.StatusForbidden, "只能在运行服务的电脑上打开文件夹")
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
 	dir, _ := filepath.Abs(s.downloadDir())
 	_ = os.MkdirAll(dir, 0o755)
 	var cmd *exec.Cmd
@@ -455,15 +491,36 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"downloadDir": dir, "dataDir": s.dataDir, "version": Version})
 }
 
+// 设置只允许在运行服务的电脑上修改：服务版开放局域网后，同网段设备不能
+// 把下载目录改到任意位置。
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	if !localOnly(r) {
+		writeError(w, http.StatusForbidden, "只能在运行服务的电脑上修改设置")
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
 	var body struct {
 		DownloadDir string `json:"downloadDir"`
 	}
 	if !readJSON(w, r, &body) {
 		return
 	}
+	dir := strings.TrimSpace(body.DownloadDir)
+	if dir != "" {
+		if !filepath.IsAbs(dir) {
+			writeError(w, http.StatusBadRequest, "下载目录必须是完整路径")
+			return
+		}
+		dir = filepath.Clean(dir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			writeError(w, http.StatusBadRequest, "无法创建下载目录: "+err.Error())
+			return
+		}
+	}
 	settings := core.GetWebSettings()
-	settings.DownloadDir = strings.TrimSpace(body.DownloadDir)
+	settings.DownloadDir = dir
 	if err := core.SaveWebSettings(settings); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -511,8 +568,10 @@ func withCORS(next http.Handler) http.Handler {
 				return
 			}
 			if origin := r.Header.Get("Origin"); origin != "" {
+				// 只接受 http(s) 的本机 / 局域网页面。沙箱 iframe、file://、data: 页面
+				// 以及跨站重定向后浏览器发送的 "Origin: null" 没有主机名，必须拒绝。
 				u, err := url.Parse(origin)
-				if err != nil || !localHost(u.Host) {
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !localHost(u.Host) {
 					writeError(w, http.StatusForbidden, "forbidden")
 					return
 				}
@@ -538,10 +597,62 @@ func localHost(hostport string) bool {
 		host = h
 	}
 	host = strings.Trim(host, "[]")
+	if host == "" {
+		// 空主机名不是"不带点的局域网主机名"：Origin: null 等不透明来源解析后就是空。
+		return false
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 	}
 	return !strings.Contains(host, ".") || strings.HasSuffix(host, ".local")
+}
+
+// fromLoopback 判断请求是否来自本机（按 TCP 对端地址，不信任任何请求头）。
+func fromLoopback(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// loopbackOrigin 检查浏览器带来的 Origin：没有 Origin（同源 GET、非浏览器客户端）时
+// 放行；有 Origin 时必须是本机页面（localhost 或回环 IP）。本机浏览器的请求总是来自
+// 127.0.0.1，只看 TCP 对端挡不住用户打开的局域网页面借浏览器调用本机专用接口。
+func loopbackOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// localOnly 判断请求是否来自本机上的本机页面：TCP 对端是回环地址，且浏览器
+// 带来的 Origin（如有）也是本机。
+func localOnly(r *http.Request) bool {
+	return fromLoopback(r) && loopbackOrigin(r)
+}
+
+// requireJSON 只接受 Content-Type 为 application/json 的请求体。跨站网页能不经
+// 预检发出 text/plain、表单等"简单请求"，要求 JSON 后它们必须先通过 CORS 预检。
+// 不满足时已写出 415。
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "请求格式错误：需要 JSON 请求体")
+		return false
+	}
+	return true
 }
 
 func queryOr(r *http.Request, key, def string) string {
@@ -552,7 +663,18 @@ func queryOr(r *http.Request, key, def string) string {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+	return readJSONLimit(w, r, v, 1<<20, "")
+}
+
+// readJSONLimit 读取至多 limit 字节的 JSON 请求体。超出上限时，tooLarge 非空则
+// 返回 413 和该提示，否则与格式错误一样返回 400。
+func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64, tooLarge string) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
+		var maxBytes *http.MaxBytesError
+		if tooLarge != "" && errors.As(err, &maxBytes) {
+			writeError(w, http.StatusRequestEntityTooLarge, tooLarge)
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return false
 	}

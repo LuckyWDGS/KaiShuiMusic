@@ -1,6 +1,7 @@
 // 后端接口封装。PC 版与后端同源；手机 / 电视版可在设置中填写局域网内 PC 的服务地址。
 import type {
-  DetailKind, Home, LibraryData, Resolved, SavedPlaylist, SearchChunk, SearchType, Song, SourceInfo, Station,
+  DetailKind, Home, LibraryData, PluginCapability, PluginInstallSource, PluginStatus, Resolved, SavedPlaylist,
+  SearchChunk, SearchType, Song, SourceCatalog, Station,
 } from '@/types'
 
 const BASE_KEY = 'kaishui.serverBase'
@@ -48,6 +49,32 @@ function isResolved(value: unknown): value is Resolved {
     && (value.expires_at === undefined || typeof value.expires_at === 'number' && Number.isFinite(value.expires_at))
 }
 
+const PLUGIN_CAPABILITIES: readonly string[] = ['search', 'stream', 'lyric'] satisfies PluginCapability[]
+
+/** 插件状态来自插件自报的信息；Go 的空切片会编码成 null，这里统一成数组，缺少 ID 的条目视为无效 */
+function toPluginStatus(value: unknown): PluginStatus | null {
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return null
+  const caps = Array.isArray(value.capabilities) ? value.capabilities : []
+  return {
+    ...(value as unknown as PluginStatus),
+    name: typeof value.name === 'string' && value.name.trim() ? value.name : value.id,
+    enabled: value.enabled === true,
+    capabilities: caps.filter((c): c is PluginCapability => typeof c === 'string' && PLUGIN_CAPABILITIES.includes(c)),
+    installed_at: typeof value.installed_at === 'number' && Number.isFinite(value.installed_at) ? value.installed_at : 0,
+  }
+}
+
+function pluginStatus(value: unknown): PluginStatus {
+  const status = toPluginStatus(value)
+  if (!status) throw new ApiError('插件服务响应异常，请重试', 200, true)
+  return status
+}
+
+function pluginList(value: unknown): { plugins: PluginStatus[] } {
+  const list = isRecord(value) && Array.isArray(value.plugins) ? value.plugins : []
+  return { plugins: list.map(toPluginStatus).filter((p): p is PluginStatus => p !== null) }
+}
+
 async function request<T>(path: string, init?: RequestInit & { params?: Record<string, string | number | undefined> }): Promise<T> {
   let res: Response
   try {
@@ -78,7 +105,7 @@ async function request<T>(path: string, init?: RequestInit & { params?: Record<s
 const post = <T>(path: string, body: unknown) => request<T>(path, { method: 'POST', body: JSON.stringify(body) })
 
 export const api = {
-  sources: () => request<Record<string, SourceInfo[]>>('/sources'),
+  sources: () => request<SourceCatalog>('/sources'),
   home: () => request<Home>('/home'),
   feed: (page: number) => request<Song[]>('/feed', { params: { page } }),
   stations: () => request<{ common: Station[]; more: Station[] }>('/stations'),
@@ -129,6 +156,17 @@ export const api = {
 
   settings: () => request<{ downloadDir: string; dataDir: string; version: string }>('/settings'),
   saveSettings: (s: { downloadDir: string }) => post<{ downloadDir: string }>('/settings', s),
+
+  // 音源插件。安装、删除、启停只允许在运行服务的电脑上操作，其它设备会收到 403 和服务端的说明
+  plugins: async () => pluginList(await request<unknown>('/plugins')),
+  /** 只发送 code 或 url 其中一个字段 */
+  installPlugin: async (from: PluginInstallSource) =>
+    pluginStatus(await post<unknown>('/plugins',
+      'code' in from && typeof from.code === 'string' ? { code: from.code } : { url: (from as { url: string }).url })),
+  removePlugin: async (id: string) =>
+    pluginList(await request<unknown>(`/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' })),
+  setPluginEnabled: async (id: string, enabled: boolean) =>
+    pluginStatus(await post<unknown>(`/plugins/${encodeURIComponent(id)}/enabled`, { enabled })),
 }
 
 /** 本地下载文件的虚拟来源，id 为下载目录内的相对路径 */
